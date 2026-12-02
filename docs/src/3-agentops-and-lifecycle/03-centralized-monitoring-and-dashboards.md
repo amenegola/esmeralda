@@ -325,17 +325,20 @@ All tiles are PromQL over the usage metrics:
 
 **What it is:** a Cloud Monitoring *alert policy* evaluates a metric condition and notifies one or more *notification channels* when it is breached.
 
-**In Esmeralda:** two channels are created: an email channel (address set in the Layer 4 live config) and a Pub/Sub channel on topic `esmeralda-monitoring-alerts-<env>`, available for automated remediation.
+**In Esmeralda:** alert policies are wired to the channels configured in `env.yaml` `monitoring_config`:
+* **Notification channels**: an email channel (address set in the Layer 4 live config via `alert_email_address`), a Pub/Sub channel on topic `esmeralda-monitoring-alerts-<env>` (for automated remediation), and any external channel IDs declared in `monitoring_config.notification_channels` (Slack, PagerDuty, etc.).
+* **Threshold overrides**: `token_anomaly_threshold_5m` (500,000 tokens default), `p95_latency_threshold_ms` (10,000 ms default), and `error_rate_threshold_pct` (2.0% 5xx default).
+* **Feature toggles**: `enable_tco_volume_alerts` (toggles the 5-minute token rate-of-change anomaly alert) and `enable_reasoning_engine_alerts` (toggles the Reasoning Engine quota alert).
 
 | Alert Policy (`[Esmeralda <env>] ...`) | Condition | Channels |
 | :--- | :--- | :--- |
-| **Runaway Agent Loop - Token Budget Exceeded** | P99 of `usage/input_tokens` (per model call or gateway request) > `runaway_loop_token_threshold` (50,000 in dev) for 60s | Email + Pub/Sub |
-| **Reasoning Engine High Query Rate / 429 Quota** | Reasoning Engine `request_count` rate > 80 for 3 min | Email + Pub/Sub |
-| **High P95 Latency (>10s)** | Cloud Run `request_latencies` P95 > 10,000 ms for 5 min | Email |
-| **Token Rate-of-Change Anomaly (>300% Spike)** | PromQL: input + output tokens over 5 min (all producers) > 500,000 | Email + Pub/Sub |
-| **Unattributed Usage - Records Without a Verified Caller** | Any `usage/unattributed_guarded_records` in 5 min (expected: 0): guarded workloads only (not Agent Runtime). On by default (`alert_on_unattributed_usage`) | Email + Pub/Sub |
-| **Gateway Attribution - Principal Without a Team** | Any `attribution/gateway_unattributed_decisions` in 5 min (expected: 0): an Agent Gateway decision let through a principal that has no `principal_teams` row. Created by the Layer 5 `iap-egress` unit, follows `alert_on_unattributed_usage` | Email + Pub/Sub |
-| **SecOps - Privilege Escalation & IAM Modification Alert** | Any `security/iam_privilege_changes` event | Email + Pub/Sub |
+| **Runaway Agent Loop - Token Budget Exceeded** | P99 of `usage/input_tokens` (per model call or gateway request) > `runaway_loop_token_threshold` (50,000 in dev) for 60s | Email + Pub/Sub + Notification Channels |
+| **Reasoning Engine High Query Rate / 429 Quota** | Reasoning Engine `request_count` rate > 80 for 3 min (enabled via `enable_reasoning_engine_alerts`) | Email + Pub/Sub + Notification Channels |
+| **High P95 Latency (>10s)** | Cloud Run `request_latencies` P95 > `p95_latency_threshold_ms` (10,000 ms) for 5 min | Email + Notification Channels |
+| **Token Rate-of-Change Anomaly (>300% Spike)** | PromQL: input + output tokens over 5 min (all producers) > `token_anomaly_threshold_5m` (500,000; enabled via `enable_tco_volume_alerts`) | Email + Pub/Sub + Notification Channels |
+| **Unattributed Usage - Records Without a Verified Caller** | Any `usage/unattributed_guarded_records` in 5 min (expected: 0): guarded workloads only (not Agent Runtime). On by default (`alert_on_unattributed_usage`) | Email + Pub/Sub + Notification Channels |
+| **Gateway Attribution - Principal Without a Team** | Any `attribution/gateway_unattributed_decisions` in 5 min (expected: 0): an Agent Gateway decision let through a principal that has no `principal_teams` row. Created by the Layer 5 `iap-egress` unit, follows `alert_on_unattributed_usage` | Email + Pub/Sub + Notification Channels |
+| **SecOps - Privilege Escalation & IAM Modification Alert** | Any `security/iam_privilege_changes` event | Email + Pub/Sub + Notification Channels |
 
 > [!IMPORTANT]
 > Unattributed usage is checked where the caller can be verified. A guarded workload (an MCP server on Cloud Run with the catalog caller guard, or a workload on GKE or another cloud) records `caller.verified = true` for every allowed caller, so any record without it counts. Agents on Agent Runtime never receive the caller's credential: their records always say `caller.verified = false`, so they are excluded from that count. Their hops are checked at the Agent Gateway instead, through the gateway decision count. See [5.3 §5](../5-multi-cloud/03-unified-observability-and-chargeback.md#5-verified-attribution-on-internal-hops-end-to-end).
@@ -343,7 +346,7 @@ All tiles are PromQL over the usage metrics:
 > [!NOTE]
 > Secret access and Reasoning Engine deployments are tracked as metrics and in `vw_security_audit_trail`, but have no alert policy. The Pub/Sub topic has no subscriber in the IaC yet.
 >
-> When the optional Envoy adapter is enabled (`envoy` in `gateways.enabled`), Layer 4 also creates a 5xx-ratio alert and a token-fetch-failure alert for `envoy-gateway-<env>`, and excludes it from the P95 latency alert. The default `direct` backend has no proxy of its own, so it adds no alert.
+> When the optional Envoy adapter is enabled (`envoy` in `gateways.enabled`), Layer 4 also creates a 5xx-ratio alert (threshold `error_rate_threshold_pct`) and a token-fetch-failure alert for `envoy-gateway-<env>`, and excludes it from the P95 latency alert. The default `direct` backend has no proxy of its own, so it adds no alert.
 
 ### Service Level Objectives (SLOs)
 
@@ -353,11 +356,12 @@ All tiles are PromQL over the usage metrics:
 
 | Service | SLO | Metric |
 | :--- | :--- | :--- |
+| `esmeralda-entrypoint-<env>` (internal Application Load Balancer) | `availability`: 99.9% non-5xx requests | `loadbalancing.googleapis.com/https/internal/request_count` |
 | `esmeralda-mcp-<name>-<env>`, one per MCP server in `slo_mcp_services` (Cloud Run service `<name>-<env>`) | `availability`: 99.5% non-5xx requests; `latency`: 95% under 5,000 ms | `run.googleapis.com/request_count`, `run.googleapis.com/request_latencies` |
 | `esmeralda-agents-<env>` (all Agent Engine agents) | `availability`: 99.5% non-5xx queries; `latency`: 95% under 10,000 ms (end to end, streamed queries included) | `aiplatform.googleapis.com/reasoning_engine/request_count`, `.../request_latencies` |
 
 > [!NOTE]
-> The former platform SLOs pointed at `cx-mortgage-orchestrator` as a Cloud Run service, but it runs on Agent Engine, so they never had data. The agent SLOs now use the Agent Engine platform metrics, which every Reasoning Engine emits whatever its framework.
+> The former platform SLOs pointed at `cx-mortgage-orchestrator` as a Cloud Run service, but it runs on Agent Engine, so they never had data. The agent SLOs now use the Agent Engine platform metrics, which every Reasoning Engine emits whatever its framework, and the entry point load balancer provides platform ingress availability.
 
 ### Cloud Data Loss Prevention (DLP) PII Template
 

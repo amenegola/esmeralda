@@ -90,16 +90,17 @@ variable "slo_mcp_services" {
 
 variable "slo_config" {
   type = object({
-    mcp_availability_goal   = optional(number, 0.995)
-    mcp_latency_goal        = optional(number, 0.95)
-    mcp_latency_ms          = optional(number, 5000)
-    agent_availability_goal = optional(number, 0.995)
-    agent_latency_goal      = optional(number, 0.95)
-    agent_latency_ms        = optional(number, 10000)
+    mcp_availability_goal        = optional(number, 0.995)
+    mcp_latency_goal             = optional(number, 0.95)
+    mcp_latency_ms               = optional(number, 5000)
+    agent_availability_goal      = optional(number, 0.995)
+    agent_latency_goal           = optional(number, 0.95)
+    agent_latency_ms             = optional(number, 10000)
+    entrypoint_availability_goal = optional(number, 0.999)
   })
   default     = {}
   nullable    = false
-  description = "SLO goals (fractions) and latency thresholds (ms) for the MCP Cloud Run services and the Agent Engine agents."
+  description = "SLO goals (fractions) and latency thresholds (ms) for the entry point load balancer, MCP Cloud Run services and the Agent Engine agents."
 }
 
 variable "alert_on_unattributed_usage" {
@@ -111,11 +112,15 @@ variable "alert_on_unattributed_usage" {
   description = "Alert when a guarded workload's esmeralda.usage record lacks a verified caller, or a gateway lets through a principal without a principal_teams row (expected count: 0, design principle 'fail closed')."
 }
 
-# env.yaml's monitoring_config. Only error_rate_threshold_pct is wired so far (the ingress gateway 5xx
-# alert); the other attributes there are dropped on type conversion until something uses them.
+# env.yaml's monitoring_config.
 variable "monitoring_config" {
   type = object({
-    error_rate_threshold_pct = optional(number, 2.0)
+    notification_channels          = optional(list(string), [])
+    token_anomaly_threshold_5m     = optional(number, 500000)
+    p95_latency_threshold_ms       = optional(number, 10000)
+    error_rate_threshold_pct       = optional(number, 2.0)
+    enable_tco_volume_alerts       = optional(bool, true)
+    enable_reasoning_engine_alerts = optional(bool, true)
   })
   default     = {}
   nullable    = false

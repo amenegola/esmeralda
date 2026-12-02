@@ -607,8 +607,48 @@ def test_slos_target_real_services():
     assert "CLOUD_RUN" not in slo and "basic_service" not in slo
     assert "cx-mortgage-orchestrator" not in slo
     services = _blocks(slo, "resource", "google_monitoring_custom_service")
-    assert set(services) == {"mcp", "agents"}
+    assert set(services) == {"mcp", "agents", "entrypoint"}
     slos = _blocks(slo, "resource", "google_monitoring_slo")
-    assert set(slos) == {"mcp_availability", "mcp_latency", "agent_availability", "agent_latency"}
+    assert set(slos) == {"mcp_availability", "mcp_latency", "agent_availability", "agent_latency", "entrypoint_availability"}
     assert "run.googleapis.com/request_latencies" in slos["mcp_latency"]
     assert "aiplatform.googleapis.com/reasoning_engine/request_latencies" in slos["agent_latency"]
+
+
+def test_monitoring_config_wiring():
+    root_vars = _read(GOVERNANCE / "variables.tf")
+    root_main = _read(GOVERNANCE / "main.tf")
+    alerts_vars = _read(ALERTS_DIR / "variables.tf")
+    alerts_main = _read(ALERTS_DIR / "main.tf")
+
+    expected_keys = {
+        "notification_channels",
+        "token_anomaly_threshold_5m",
+        "p95_latency_threshold_ms",
+        "error_rate_threshold_pct",
+        "enable_tco_volume_alerts",
+        "enable_reasoning_engine_alerts",
+    }
+    for key in expected_keys:
+        assert key in root_vars, f"missing {key} in governance/variables.tf"
+        assert key in alerts_vars, f"missing {key} in alert_policies/variables.tf"
+
+    assert "monitoring_config" in root_main and "var.monitoring_config" in root_main
+    assert "var.monitoring_config.notification_channels" in alerts_main
+    assert "var.monitoring_config.token_anomaly_threshold_5m" in alerts_main
+    assert "var.monitoring_config.p95_latency_threshold_ms" in alerts_main
+    assert "var.monitoring_config.error_rate_threshold_pct" in alerts_main
+    assert "var.monitoring_config.enable_tco_volume_alerts" in alerts_main
+    assert "var.monitoring_config.enable_reasoning_engine_alerts" in alerts_main
+
+
+def test_entrypoint_slo_defined():
+    slo = "\n".join(line.split("#", 1)[0] for line in _read(ALERTS_DIR / "slo.tf").splitlines())
+    services = _blocks(slo, "resource", "google_monitoring_custom_service")
+    assert "entrypoint" in services
+    slos = _blocks(slo, "resource", "google_monitoring_slo")
+    assert "entrypoint_availability" in slos
+    entrypoint_slo = slos["entrypoint_availability"]
+    assert "local.entrypoint_requests" in entrypoint_slo
+    assert 'metric.labels.response_code_class = \\"5xx\\"' in entrypoint_slo or 'metric.labels.response_code_class = "5xx"' in entrypoint_slo
+    assert "loadbalancing.googleapis.com/https/internal/request_count" in slo
+    assert "internal_http_lb_rule" in slo
