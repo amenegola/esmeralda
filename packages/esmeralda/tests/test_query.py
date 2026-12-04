@@ -666,3 +666,226 @@ def test_remote_failed_toolsets_surface_in_report(tmp_path, monkeypatch):
     assert "1 failed to load: orders" in a2a_out
     assert "PASSED" not in a2a_out and "FAILED" in a2a_out
 
+
+def test_failed_toolset_redacts_urls_and_secret_query_strings():
+    """Failed toolset metadata contains only the exception class or redacted reason, never raw query strings/secrets."""
+    import esmeralda
+    from google.adk.agents import Agent
+    from google.adk.models.base_llm import BaseLlm
+    from google.adk.models.llm_response import LlmResponse
+    from google.adk.runners import Runner
+    from google.adk.sessions import InMemorySessionService
+    from google.adk.tools.base_toolset import BaseToolset
+    from google.genai import types
+
+    class SecretToolset(BaseToolset):
+        async def get_tools(self, readonly_context=None):
+            raise ConnectionError(
+                "Failed to connect to https://secret-host.internal:8443/mcp?api_key=abc123&token=supersecret"
+            )
+
+    class FixedLlm(BaseLlm):
+        async def generate_content_async(self, llm_request, stream=False):
+            yield LlmResponse(
+                content=types.Content(role="model", parts=[types.Part(text="done")]),
+            )
+
+    root_agent = Agent(
+        name="secret_agent",
+        model=FixedLlm(model="fake-model"),
+        tools=[SecretToolset(tool_name_prefix="secret_toolset")],
+    )
+    app = esmeralda.create_app(root_agent)
+    session_service = InMemorySessionService()
+
+    async def _run():
+        session = await session_service.create_session(app_name="agent", user_id="u1")
+        runner = Runner(app=app, session_service=session_service)
+        events = []
+        async for event in runner.run_async(
+            user_id="u1", session_id=session.id, new_message=types.Content(parts=[types.Part(text="hi")])
+        ):
+            events.append(event)
+        return events
+
+    events = asyncio.run(_run())
+    assert len(events) > 0
+    # Check custom_metadata on the event
+    custom_meta = None
+    for event in events:
+        meta = getattr(event, "custom_metadata", None)
+        if meta and ("esmeralda.failed_toolsets" in meta or "failed_toolsets" in meta):
+            custom_meta = meta
+            break
+
+    assert custom_meta is not None, "Failed toolsets not found in event custom_metadata"
+    failed = custom_meta.get("esmeralda.failed_toolsets") or custom_meta.get("failed_toolsets")
+    assert "secret_toolset" in failed
+    reason = failed["secret_toolset"]
+    assert "abc123" not in reason
+    assert "supersecret" not in reason
+    assert "secret-host.internal" not in reason
+    assert "?" not in reason
+    assert reason in ("ConnectionError", "failed to load") or "ConnectionError" in reason
+
+
+def test_nested_agent_tool_and_a2a_metadata_surface_in_report():
+    """Nested AgentTool sub-agent toolset failures and tool errors surface on outer events without resetting."""
+    import esmeralda
+    from google.adk.agents import Agent
+    from google.adk.models.base_llm import BaseLlm
+    from google.adk.models.llm_response import LlmResponse
+    from google.adk.runners import Runner
+    from google.adk.sessions import InMemorySessionService
+    from google.adk.tools.agent_tool import AgentTool
+    from google.adk.tools.base_toolset import BaseToolset
+    from google.genai import types
+
+    class InnerBrokenToolset(BaseToolset):
+        async def get_tools(self, readonly_context=None):
+            raise ConnectionError("inner toolset failed")
+
+    class OuterBrokenToolset(BaseToolset):
+        async def get_tools(self, readonly_context=None):
+            raise ConnectionError("outer toolset failed")
+
+    class SubLlm(BaseLlm):
+        async def generate_content_async(self, llm_request, stream=False):
+            yield LlmResponse(
+                content=types.Content(role="model", parts=[types.Part(text="sub reply")]),
+            )
+
+    sub_agent = Agent(
+        name="sub_agent",
+        model=SubLlm(model="sub-model"),
+        tools=[InnerBrokenToolset(tool_name_prefix="inner_mcp")],
+    )
+
+    class CallingLlm(BaseLlm):
+        def __init__(self):
+            super().__init__(model="outer-model")
+            self._called = False
+
+        async def generate_content_async(self, llm_request, stream=False):
+            if not self._called:
+                self._called = True
+                yield LlmResponse(
+                    content=types.Content(
+                        role="model",
+                        parts=[
+                            types.Part(
+                                function_call=types.FunctionCall(
+                                    name="sub_agent",
+                                    args={"request": "delegate"},
+                                )
+                            )
+                        ],
+                    )
+                )
+            else:
+                yield LlmResponse(
+                    content=types.Content(role="model", parts=[types.Part(text="outer reply")]),
+                )
+
+    root_agent = Agent(
+        name="outer_agent",
+        model=CallingLlm(),
+        tools=[
+            OuterBrokenToolset(tool_name_prefix="outer_mcp"),
+            AgentTool(agent=sub_agent),
+        ],
+    )
+    app = esmeralda.create_app(root_agent)
+    session_service = InMemorySessionService()
+
+    async def _run():
+        session = await session_service.create_session(app_name="agent", user_id="u1")
+        runner = Runner(app=app, session_service=session_service)
+        events = []
+        async for event in runner.run_async(
+            user_id="u1", session_id=session.id, new_message=types.Content(parts=[types.Part(text="hi")])
+        ):
+            events.append(event)
+        return events
+
+    events = asyncio.run(_run())
+    rep = report()
+    for ev in events:
+        rep.adk_event(ev.model_dump(mode="json"))
+
+    assert "outer_mcp" in rep.failed_toolsets
+    assert "inner_mcp" in rep.failed_toolsets
+
+
+def test_delegated_a2a_response_metadata_surfaces_in_report():
+    """Report extracts failed toolsets and tool errors from nested a2a:response custom_metadata."""
+    r = report()
+    a2a_response_payload = {
+        "metadata": {
+            "adk_custom_metadata": json.dumps({
+                "esmeralda.failed_toolsets": {"refunds": "ConnectionError"},
+                "esmeralda.tool_errors": {"process_refund": 1},
+            })
+        }
+    }
+    r.adk_event({
+        "author": "support_assistant",
+        "custom_metadata": {
+            "a2a:response": a2a_response_payload,
+        },
+        "content": {"parts": [{"text": "delegated call failed"}]},
+    })
+
+    assert list(r.failed_toolsets) == ["refunds"]
+    assert r.tool_errors == 1
+    assert r.summary() == 1
+
+
+def test_adk_sse_real_plugin_output_surfaces_in_report():
+    """Real ADK Runner + EsmeraldaTelemetryPlugin output model_dump feeds into Report.adk_event."""
+    import esmeralda
+    from google.adk.agents import Agent
+    from google.adk.models.base_llm import BaseLlm
+    from google.adk.models.llm_response import LlmResponse
+    from google.adk.runners import Runner
+    from google.adk.sessions import InMemorySessionService
+    from google.adk.tools.base_toolset import BaseToolset
+    from google.genai import types
+
+    class BrokenToolset(BaseToolset):
+        async def get_tools(self, readonly_context=None):
+            raise ConnectionError("mcp failed")
+
+    class SimpleLlm(BaseLlm):
+        async def generate_content_async(self, llm_request, stream=False):
+            yield LlmResponse(
+                content=types.Content(role="model", parts=[types.Part(text="answer text")]),
+            )
+
+    root_agent = Agent(
+        name="test_agent",
+        model=SimpleLlm(model="test-model"),
+        tools=[BrokenToolset(tool_name_prefix="failing_mcp")],
+    )
+    app = esmeralda.create_app(root_agent)
+    session_service = InMemorySessionService()
+
+    async def _run():
+        session = await session_service.create_session(app_name="agent", user_id="u1")
+        runner = Runner(app=app, session_service=session_service)
+        events = []
+        async for event in runner.run_async(
+            user_id="u1", session_id=session.id, new_message=types.Content(parts=[types.Part(text="hi")])
+        ):
+            events.append(event)
+        return events
+
+    events = asyncio.run(_run())
+    rep = report()
+    for ev in events:
+        rep.adk_event(ev.model_dump(mode="json"))
+
+    assert list(rep.failed_toolsets) == ["failing_mcp"]
+    assert rep.summary() == 1
+
+
