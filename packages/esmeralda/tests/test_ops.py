@@ -1040,3 +1040,54 @@ def test_cli_mcp_reports_missing_checkout(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     assert cli.main(["mcp"]) == 2
     assert "No Esmeralda checkout" in capsys.readouterr().err
+
+
+def test_verify_fails_when_specialist_tools_denied(checkout, monkeypatch):
+    """When a specialist sub-agent's tool calls are denied during A2A delegation, the orchestrator step must fail."""
+    monkeypatch.setattr(runtime, "test_gateway", lambda *a, **k: {"passed": True, "ok": 1, "failed": 0, "hosts": []})
+    monkeypatch.setattr(
+        runtime,
+        "verify_registry_egress",
+        lambda *a, **k: {"env": "dev", "passed": True, "ok": 1, "failed": 0, "checks": []},
+    )
+    monkeypatch.setattr(
+        runtime,
+        "verify_catalog_drift",
+        lambda *a, **k: {
+            "env": "dev",
+            "step": {"step": "catalog-drift", "passed": True, "warning": False, "seconds": 0.1, "detail": "no drift"},
+        },
+    )
+
+    async def fake_query(_root, env, agent, message, *, timeout=300.0, session=None):
+        if agent == "order-ops-specialist":
+            return {
+                "env": env,
+                "agent": agent,
+                "passed": False,
+                "tool_errors": 1,
+                "errors": ["1 tool call(s) returned an error"],
+                "answer": "Permission denied accessing orders tool.",
+                "seconds": 0.1,
+            }
+        # The orchestrator delegates to the specialist, but tool call was denied remotely.
+        # Its own event stream has no local tool errors, but the answer indicates denial / failure.
+        return {
+            "env": env,
+            "agent": agent,
+            "passed": True,
+            "tool_errors": 0,
+            "errors": [],
+            "answer": "I checked with the order specialist, but the tool call was denied (permission denied for ORD-2026-4102).",
+            "seconds": 0.1,
+        }
+
+    monkeypatch.setattr(runtime, "query_agent", fake_query)
+
+    result = asyncio.run(runtime.verify(checkout, "dev", scenario="store"))
+    assert result["passed"] is False
+    assert result["queries"]["order-ops-specialist"]["passed"] is False
+    assert result["queries"]["support-assistant"]["passed"] is False
+    orch_step = next(s for s in result["steps"] if s["step"] == "support-assistant")
+    assert orch_step["passed"] is False
+
