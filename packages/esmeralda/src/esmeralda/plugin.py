@@ -38,8 +38,10 @@ Telemetry never breaks a request: failures are logged and the run continues.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
+import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -57,6 +59,52 @@ logger = logging.getLogger(__name__)
 _MAX_TRACKED = 1024
 
 LEGACY_EVENTS_ENV = "ESMERALDA_LEGACY_TELEMETRY_EVENTS"
+
+_TOOLSET_FAILURE_RE = re.compile(
+    r"^Agent (?P<agent>\S+) will run without the tools from toolset (?P<cls>\S+?)"
+    r"(?: \(prefix '(?P<prefix>[^']+)'\))?, which failed to load:\s*(?P<reason>.*)$",
+    re.DOTALL,
+)
+_LLM_AGENT_LOGGERS = (
+    "google_adk.google.adk.agents.llm_agent",
+    "google.adk.agents.llm_agent",
+)
+
+_current_toolset_failures: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+    "_current_toolset_failures", default=None
+)
+
+
+def _parse_toolset_failure(record: logging.LogRecord) -> tuple[str, str, str] | None:
+    args = record.args
+    if isinstance(args, tuple) and len(args) >= 4 and "will run without the tools from toolset" in str(record.msg):
+        agent, cls_name, prefix_part, exc = args[0], args[1], str(args[2]), args[3]
+        prefix = prefix_part[len(" (prefix ") : -1].strip("'\"") if prefix_part.startswith(" (prefix ") else ""
+        reason = str(exc).strip() or (type(exc).__name__ if isinstance(exc, BaseException) else str(cls_name))
+        return str(agent), prefix or str(cls_name), reason
+
+    match = _TOOLSET_FAILURE_RE.match(record.getMessage())
+    if match is None:
+        return None
+    name = match.group("prefix") or match.group("cls")
+    reason = match.group("reason").strip() or match.group("cls")
+    return match.group("agent"), name, reason
+
+
+class _PluginToolsetFailureFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        parsed = _parse_toolset_failure(record)
+        if parsed is not None:
+            _agent, toolset_name, reason = parsed
+            current = _current_toolset_failures.get()
+            if current is not None:
+                current[toolset_name] = reason
+        return True
+
+
+_PLUGIN_TOOLSET_FILTER = _PluginToolsetFailureFilter()
+for _logger_name in _LLM_AGENT_LOGGERS:
+    logging.getLogger(_logger_name).addFilter(_PLUGIN_TOOLSET_FILTER)
 
 
 @dataclass
@@ -107,6 +155,7 @@ class EsmeraldaTelemetryPlugin(BasePlugin):
 
     async def before_run_callback(self, *, invocation_context: Any) -> None:
         lifecycle.finalize(self._finalize_steps)
+        _current_toolset_failures.set({})
         caller = context.from_invocation(invocation_context)
         if caller:
             _remember(self._baggage_tokens, invocation_context.invocation_id, context.attach_baggage(caller))
@@ -124,6 +173,17 @@ class EsmeraldaTelemetryPlugin(BasePlugin):
             )
         except Exception:
             logger.exception("Failed to start invocation telemetry")
+        return None
+
+    async def on_event_callback(self, *, invocation_context: Any, event: Any) -> Any:
+        failures = _current_toolset_failures.get()
+        if failures:
+            if getattr(event, "custom_metadata", None) is None:
+                event.custom_metadata = {}
+            if "failed_toolsets" not in event.custom_metadata:
+                event.custom_metadata["failed_toolsets"] = dict(failures)
+            else:
+                event.custom_metadata["failed_toolsets"].update(failures)
         return None
 
     async def after_run_callback(self, *, invocation_context: Any) -> None:
@@ -146,6 +206,7 @@ class EsmeraldaTelemetryPlugin(BasePlugin):
         except Exception:
             logger.exception("Failed to emit invocation telemetry")
         finally:
+            _current_toolset_failures.set(None)
             context.detach_baggage(self._baggage_tokens.pop(invocation_context.invocation_id, None))
 
     # ---- tools ----------------------------------------------------------------------------

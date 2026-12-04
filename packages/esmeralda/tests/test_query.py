@@ -384,6 +384,65 @@ def test_a2a_url_target_against_a_real_a2a_server(agent_dir, monkeypatch):
     assert sys.modules["agent"].SEEN_CALLERS[-1] == caller
 
 
+def test_a2a_url_target_with_broken_toolset_fails_and_names_toolset(tmp_path, monkeypatch):
+    """An A2A server with broken toolset surfaces load failures via telemetry plugin metadata."""
+    from a2a.server.apps import A2ARESTFastAPIApplication
+    from a2a.server.request_handlers import DefaultRequestHandler
+    from a2a.server.tasks import InMemoryTaskStore
+    from a2a.types import AgentCapabilities, AgentCard
+    from google.adk.a2a.executor.a2a_agent_executor import A2aAgentExecutor
+    from google.adk.agents import Agent
+    from google.adk.models.base_llm import BaseLlm
+    from google.adk.models.llm_response import LlmResponse
+    from google.adk.runners import Runner
+    from google.adk.sessions import InMemorySessionService
+    from google.adk.tools.base_toolset import BaseToolset
+    from google.genai import types
+    import esmeralda
+
+    class BrokenToolset(BaseToolset):
+        async def get_tools(self, readonly_context=None):
+            raise ConnectionError("Failed to create MCP session: refused")
+
+    class FixedLlm(BaseLlm):
+        async def generate_content_async(self, llm_request, stream=False):
+            yield LlmResponse(
+                content=types.Content(role="model", parts=[types.Part(text="answer without tools")]),
+            )
+
+    root_agent = Agent(
+        name="broken_a2a_agent",
+        model=FixedLlm(model="fake-model"),
+        tools=[BrokenToolset(tool_name_prefix="refunds")],
+    )
+    app = esmeralda.create_app(root_agent)
+    executor = A2aAgentExecutor(runner=Runner(app=app, session_service=InMemorySessionService()))
+    card = AgentCard(
+        name="broken-a2a-agent",
+        description="test",
+        url="https://broken-a2a.esmeralda.internal",
+        version="1.0.0",
+        capabilities=AgentCapabilities(streaming=False),
+        default_input_modes=["text/plain"],
+        default_output_modes=["text/plain"],
+        skills=[],
+        preferred_transport="HTTP+JSON",
+    )
+    handler = DefaultRequestHandler(agent_executor=executor, task_store=InMemoryTaskStore())
+    asgi = A2ARESTFastAPIApplication(agent_card=card, http_handler=handler).build()
+    monkeypatch.setattr(q, "http_client", lambda **kw: httpx.AsyncClient(transport=httpx.ASGITransport(app=asgi), **kw))
+
+    a2a_config = AgentConfig(directory=tmp_path, name="broken-a2a-agent", framework="a2a")
+    r = report()
+    asyncio.run(q.run(a2a_config, q.Query("hi"), r, url="http://localhost:8080"))
+
+    assert list(r.failed_toolsets) == ["refunds"]
+    assert r.summary() == 1
+    out = r.stream.getvalue()
+    assert "1 failed to load: refunds" in out
+    assert "PASSED" not in out and "FAILED" in out
+
+
 # ---- CLI -------------------------------------------------------------------------------------
 
 
@@ -584,8 +643,8 @@ def test_remote_failed_toolsets_surface_in_report(tmp_path, monkeypatch):
         task = {
             "id": "task-1",
             "contextId": "ctx-1",
-            "status": {"state": "completed"},
-            "artifacts": [{"parts": [{"kind": "text", "text": "unable to process with tools"}]}],
+            "status": {"state": "TASK_STATE_COMPLETED"},
+            "artifacts": [{"parts": [{"text": "unable to process with tools"}]}],
             "metadata": {
                 "adk_custom_metadata": json.dumps({
                     "failed_toolsets": {"orders": "Failed to create MCP session: refused"}
@@ -593,7 +652,7 @@ def test_remote_failed_toolsets_surface_in_report(tmp_path, monkeypatch):
                 "adk_usage_metadata": {"promptTokenCount": 5, "candidatesTokenCount": 2, "totalTokenCount": 7},
             },
         }
-        return httpx.Response(200, json=task)
+        return httpx.Response(200, json={"task": task})
 
     monkeypatch.setattr(
         q, "http_client", lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(a2a_server), **kw)

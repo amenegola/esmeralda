@@ -46,6 +46,26 @@ def _is_tool_error(response: Any) -> bool:
     return isinstance(response, dict) and bool(response.get("isError") or response.get("error"))
 
 
+def _extract_failed_toolsets(obj: Any) -> Any:
+    if not isinstance(obj, dict):
+        return None
+    if "failed_toolsets" in obj:
+        return obj["failed_toolsets"]
+    for key in ("custom_metadata", "adk_custom_metadata", "metadata"):
+        val = obj.get(key)
+        if isinstance(val, str):
+            try:
+                val = json.loads(val)
+            except Exception:
+                val = None
+        if isinstance(val, dict) and "failed_toolsets" in val:
+            return val["failed_toolsets"]
+    state_delta = obj.get("actions", {}).get("state_delta") if isinstance(obj.get("actions"), dict) else None
+    if isinstance(state_delta, dict) and "failed_toolsets" in state_delta:
+        return state_delta["failed_toolsets"]
+    return None
+
+
 @dataclass
 class Report:
     stream: TextIO = field(default_factory=lambda: sys.stdout)
@@ -96,6 +116,29 @@ class Report:
 
     # ---- ADK events -----------------------------------------------------------------------
 
+    def _record_failed_toolsets(self, failed: Any, author: str | None = None) -> None:
+        if isinstance(failed, dict):
+            for name, reason in failed.items():
+                if isinstance(reason, dict):
+                    r_text = reason.get("reason", str(reason))
+                    agent = reason.get("agent") or author
+                else:
+                    r_text = str(reason)
+                    agent = author
+                self.toolset_failure(str(name), r_text, agent=agent)
+        elif isinstance(failed, list):
+            for item in failed:
+                if isinstance(item, dict):
+                    self.toolset_failure(
+                        str(item.get("name")),
+                        str(item.get("reason", "failed to load")),
+                        agent=item.get("agent") or author,
+                    )
+                elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                    self.toolset_failure(str(item[0]), str(item[1]), agent=author)
+                elif isinstance(item, str):
+                    self.toolset_failure(item, "failed to load", agent=author)
+
     def adk_event(self, event: Any) -> None:
         """Handles one ADK event, as a JSON dict (remote) or an Event model dump (in-process)."""
         self.events += 1
@@ -104,6 +147,11 @@ class Report:
         if not isinstance(event, dict):
             self._trace("?", self._c("2", _short(str(event))))
             return
+
+        failed = _extract_failed_toolsets(event)
+        if failed:
+            self._record_failed_toolsets(failed, author=event.get("author"))
+
         if event.get("error") or event.get("error_code"):
             self.errors.append(event)
             self._trace(event.get("author") or "?", self._c("31", "✗ error ") + _short(event, 300))
@@ -150,6 +198,13 @@ class Report:
             task = task.model_dump(mode="json", exclude_none=True, by_alias=False)
         if self.verbose:
             self.line(self._c("2", f"  [raw] {json.dumps(task, default=str)}"))
+
+        metadata = _get(task, "metadata") or {}
+        failed = _extract_failed_toolsets(metadata if isinstance(metadata, dict) else {})
+        if not failed and isinstance(task, dict):
+            failed = _extract_failed_toolsets(task)
+        if failed:
+            self._record_failed_toolsets(failed, author=_get(task, "metadata", {}).get("adk_author") or "agent")
 
         status = _get(task, "status") or {}
         state = _get(status, "state")
