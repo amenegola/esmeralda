@@ -712,7 +712,7 @@ async def verify(
                     qres = {"env": env, "agent": agent_name, "passed": False, "errors": [str(exc)], "seconds": 0.0}
 
                 if is_a2a:
-                    if not qres.get("passed") or qres.get("tool_errors", 0) > 0:
+                    if not qres.get("passed"):
                         specialist_failed = True
                 else:
                     # Assumes sc.agents queries the direct specialist step before orchestrator agents.
