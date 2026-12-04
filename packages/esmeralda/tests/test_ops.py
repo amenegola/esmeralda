@@ -1059,7 +1059,7 @@ def test_verify_fails_when_specialist_tools_denied(checkout, monkeypatch):
         },
     )
 
-    async def fake_query(_root, env, agent, message, *, timeout=300.0, session=None):
+    async def fake_query(_root, env, agent, message, *, timeout=300.0, session=None, fail_on_tool_error=False):
         if agent == "order-ops-specialist":
             return {
                 "env": env,
@@ -1070,15 +1070,13 @@ def test_verify_fails_when_specialist_tools_denied(checkout, monkeypatch):
                 "answer": "Permission denied accessing orders tool.",
                 "seconds": 0.1,
             }
-        # The orchestrator delegates to the specialist, but tool call was denied remotely.
-        # Its own event stream has no local tool errors, but the answer indicates denial / failure.
         return {
             "env": env,
             "agent": agent,
             "passed": True,
             "tool_errors": 0,
             "errors": [],
-            "answer": "I checked with the order specialist, but the tool call was denied (permission denied for ORD-2026-4102).",
+            "answer": "Order status lookup completed.",
             "seconds": 0.1,
         }
 
@@ -1090,9 +1088,11 @@ def test_verify_fails_when_specialist_tools_denied(checkout, monkeypatch):
     assert result["queries"]["support-assistant"]["passed"] is False
     orch_step = next(s for s in result["steps"] if s["step"] == "support-assistant")
     assert orch_step["passed"] is False
+    assert "not trusted because preceding specialist step 'order-ops-specialist' failed" in orch_step["detail"]
 
 
-def test_verify_fails_when_orchestrator_answer_indicates_tool_denial(checkout, monkeypatch):
+def test_verify_passes_when_orchestrator_answer_mentions_not_authorized_without_tool_errors(checkout, monkeypatch):
+    """A legitimate domain answer containing policy phrasing like 'not authorized' passes verify with 0 errors."""
     monkeypatch.setattr(runtime, "test_gateway", lambda *a, **k: {"passed": True, "ok": 1, "failed": 0, "hosts": []})
     monkeypatch.setattr(
         runtime,
@@ -1108,14 +1108,14 @@ def test_verify_fails_when_orchestrator_answer_indicates_tool_denial(checkout, m
         },
     )
 
-    async def fake_query(_root, env, agent, message, *, timeout=300.0, session=None):
+    async def fake_query(_root, env, agent, message, *, timeout=300.0, session=None, fail_on_tool_error=False):
         if agent == "order-ops-specialist":
             return {
                 "env": env,
                 "agent": agent,
                 "passed": True,
                 "tool_errors": 0,
-                "answer": "Order ORD-2026-4102 is eligible.",
+                "answer": "Order ORD-2026-4102 is outside the 30-day return window.",
                 "seconds": 0.1,
             }
         return {
@@ -1123,21 +1123,94 @@ def test_verify_fails_when_orchestrator_answer_indicates_tool_denial(checkout, m
             "agent": agent,
             "passed": True,
             "tool_errors": 0,
-            "answer": "Access denied when checking order details.",
+            "errors": [],
+            "answer": "The refund is not authorized because the order is outside the 30-day window.",
             "seconds": 0.1,
         }
 
     monkeypatch.setattr(runtime, "query_agent", fake_query)
 
     result = asyncio.run(runtime.verify(checkout, "dev", scenario="store"))
+    assert result["passed"] is True
+    assert result["queries"]["support-assistant"]["passed"] is True
+    orch_step = next(s for s in result["steps"] if s["step"] == "support-assistant")
+    assert orch_step["passed"] is True
+
+
+def test_model_armor_check_gateway_surfaces_dedicated_diagnostic_on_tool_errors(checkout, monkeypatch):
+    """ops/model_armor.py check_gateway returns its dedicated diagnostic rather than generic tool error."""
+    from esmeralda.ops import model_armor
+
+    async def fake_query(_root, _env, _agent, _msg, *, timeout=300.0, session=None, fail_on_tool_error=False):
+        # With default fail_on_tool_error=False, passed is True even with tool_errors > 0
+        return {
+            "passed": not fail_on_tool_error,
+            "tool_errors": 1,
+            "tool_calls": ["lookup"],
+            "seconds": 0.2,
+            "errors": ["1 tool call(s) returned an error"] if fail_on_tool_error else [],
+        }
+
+    monkeypatch.setattr(runtime, "query_agent", fake_query)
+    step = asyncio.run(model_armor.check_gateway(checkout, "dev", {"gateway": "on"}, timeout=30.0))
+    assert step["passed"] is False
+    assert "Model Armor may be blocking legitimate tool calls or responses" in step["detail"]
+    assert "1 tool call(s) returned an error" not in step["detail"]
+
+
+def test_verify_fails_when_orchestrator_has_delegated_a2a_response_tool_errors(checkout, monkeypatch):
+    """An orchestrator event containing a2a:response metadata with tool errors fails verify despite benign answer."""
+    from esmeralda import query as q
+
+    monkeypatch.setattr(runtime, "test_gateway", lambda *a, **k: {"passed": True, "ok": 1, "failed": 0, "hosts": []})
+    monkeypatch.setattr(
+        runtime,
+        "verify_registry_egress",
+        lambda *a, **k: {"env": "dev", "passed": True, "ok": 1, "failed": 0, "checks": []},
+    )
+    monkeypatch.setattr(
+        runtime,
+        "verify_catalog_drift",
+        lambda *a, **k: {
+            "env": "dev",
+            "step": {"step": "catalog-drift", "passed": True, "warning": False, "seconds": 0.1, "detail": "no drift"},
+        },
+    )
+    monkeypatch.setattr(repo, "output", lambda *a, **k: "projects/test/locations/us-central1/reasoningEngines/123")
+
+    async def fake_run(_config, request, report, *, url=None, engine=None):
+        if "order-ops-specialist" in str(getattr(_config, "directory", "")):
+            report.adk_event({"author": "order-ops-specialist", "content": {"parts": [{"text": "Order eligible."}]}})
+            return
+        # Orchestrator receives delegated a2a:response with tool errors
+        a2a_response_payload = {
+            "metadata": {
+                "adk_custom_metadata": json.dumps({
+                    "esmeralda.tool_errors": {"process_refund": 1},
+                })
+            }
+        }
+        report.adk_event({
+            "author": "support-assistant",
+            "custom_metadata": {"a2a:response": a2a_response_payload},
+            "content": {"parts": [{"text": "I could not retrieve that right now."}]},
+        })
+
+    monkeypatch.setattr(q, "run", fake_run)
+
+    result = asyncio.run(runtime.verify(checkout, "dev", scenario="store"))
     assert result["passed"] is False
     assert result["queries"]["support-assistant"]["passed"] is False
     orch_step = next(s for s in result["steps"] if s["step"] == "support-assistant")
     assert orch_step["passed"] is False
+    assert "1 tool call(s) returned an error" in orch_step["detail"]
 
 
-def test_query_agent_fails_on_tool_errors(checkout, monkeypatch):
+def test_query_agent_tool_error_flag_behavior(checkout, monkeypatch):
+    """query_agent defaults to fail_on_tool_error=False, but fails when fail_on_tool_error=True."""
     from esmeralda import query as q
+
+    monkeypatch.setattr(repo, "output", lambda *a, **k: "projects/test/locations/us-central1/reasoningEngines/123")
 
     async def fake_run(_config, _request, report, *, url=None, engine=None):
         report.adk_event({"author": "root", "content": {"parts": [{"function_call": {"name": "lookup", "args": {}}}]}})
@@ -1150,9 +1223,20 @@ def test_query_agent_fails_on_tool_errors(checkout, monkeypatch):
         report.adk_event({"author": "root", "content": {"parts": [{"text": "Lookup failed."}]}})
 
     monkeypatch.setattr(q, "run", fake_run)
-    result = asyncio.run(runtime.query_agent(checkout, "dev", "support-assistant", "hi"))
-    assert result["passed"] is False
-    assert result["tool_errors"] == 1
-    assert "1 tool call(s) returned an error" in result["problems"][0]
+
+    # Default is fail_on_tool_error=False -> passed=True
+    res_default = asyncio.run(runtime.query_agent(checkout, "dev", "support-assistant", "hi"))
+    assert res_default["passed"] is True
+    assert res_default["tool_errors"] == 1
+    assert "problems" not in res_default
+
+    # Explicit fail_on_tool_error=True -> passed=False
+    res_strict = asyncio.run(
+        runtime.query_agent(checkout, "dev", "support-assistant", "hi", fail_on_tool_error=True)
+    )
+    assert res_strict["passed"] is False
+    assert res_strict["tool_errors"] == 1
+    assert "1 tool call(s) returned an error" in res_strict["problems"][0]
+    assert "1 tool call(s) returned an error" in res_strict["errors"][0]
 
 
