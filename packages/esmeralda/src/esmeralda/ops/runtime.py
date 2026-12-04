@@ -68,11 +68,20 @@ def report_result(report: Any, *, fail_on_tool_error: bool = False) -> dict[str,
         result["problems"] = problems
     if report.errors:
         result["errors"] = [repo.short(e, 300) for e in report.errors[:5]]
+    elif problems:
+        result["errors"] = [repo.short(p, 300) for p in problems[:5]]
     return result
 
 
 async def query_agent(
-    root: Path, env: str, agent: str, message: str, *, timeout: float = 300.0, session: str | None = None
+    root: Path,
+    env: str,
+    agent: str,
+    message: str,
+    *,
+    timeout: float = 300.0,
+    session: str | None = None,
+    fail_on_tool_error: bool = True,
 ) -> dict[str, Any]:
     from esmeralda import query as q
     from esmeralda.config import AgentConfig
@@ -99,7 +108,12 @@ async def query_agent(
         elif found := repo.hint(text):
             text += f" ({found})"
         report.errors.append(text)
-    return {"env": env, "agent": agent, "engine": engine.rsplit("/", 1)[-1], **report_result(report)}
+    return {
+        "env": env,
+        "agent": agent,
+        "engine": engine.rsplit("/", 1)[-1],
+        **report_result(report, fail_on_tool_error=fail_on_tool_error),
+    }
 
 
 # ------------------------------------------------------------------------------------------
@@ -417,6 +431,16 @@ def test_partner(
     return summary
 
 
+_TOOL_DENIAL_RE = re.compile(
+    r"\b(permission denied|access denied|tool(?: call)? denied|tools? denied|unauthorized|not authorized|caller not allowed|caller is not allowed|403 forbidden|forbidden|tool execution failed)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_tool_denial(text: str) -> bool:
+    return bool(_TOOL_DENIAL_RE.search(text))
+
+
 @dataclass(frozen=True)
 class VerifyScenario:
     """Agent query and A2A context-continuity parameters for one ``esmeralda verify`` scenario."""
@@ -676,6 +700,7 @@ async def verify(
     if not skip_query:
         for sc in scenarios:
             sc_message = message if message is not None else sc.message
+            specialist_failed = False
             for agent_name in sc.agents:
                 is_a2a = agent_name == sc.a2a_agent
                 cid = f"verify-{uuid.uuid4()}" if is_a2a else None
@@ -683,13 +708,33 @@ async def verify(
                     qres = await query_agent(root, env, agent_name, sc_message, timeout=timeout, session=cid)
                 except OpsError as exc:
                     qres = {"env": env, "agent": agent_name, "passed": False, "errors": [str(exc)], "seconds": 0.0}
+
+                answer = str(qres.get("answer") or "")
+                if is_a2a:
+                    if not qres.get("passed") or qres.get("tool_errors", 0) > 0:
+                        specialist_failed = True
+                else:
+                    if specialist_failed and qres.get("passed"):
+                        qres["passed"] = False
+                        msg = f"Specialist sub-agent '{sc.a2a_agent}' tool call failed or was denied during delegation"
+                        qres["errors"] = [*(qres.get("errors") or []), msg]
+                    elif qres.get("passed") and _is_tool_denial(answer):
+                        qres["passed"] = False
+                        msg = f"Delegated specialist tool call was denied or failed: {repo.short(answer, 120)}"
+                        qres["errors"] = [*(qres.get("errors") or []), msg]
+
                 queries[agent_name] = qres
+                detail = (
+                    (qres.get("errors") or qres.get("problems") or [answer or "failed"])[0]
+                    if not qres.get("passed")
+                    else (answer or "passed")
+                )
                 steps.append(
                     {
                         "step": agent_name,
                         "passed": bool(qres.get("passed")),
                         "seconds": qres.get("seconds", 0.0),
-                        "detail": repo.short(qres.get("answer") or (qres.get("errors") or ["failed"])[0], 120),
+                        "detail": repo.short(detail, 120),
                     }
                 )
                 if is_a2a:
@@ -706,14 +751,17 @@ async def verify(
                         timeout=timeout,
                     )
                     queries[ctx_step] = ctx_res
+                    ctx_detail = (
+                        (ctx_res.get("errors") or ctx_res.get("problems") or [ctx_res.get("answer") or "failed"])[0]
+                        if not ctx_res.get("passed")
+                        else (ctx_res.get("answer") or "passed")
+                    )
                     steps.append(
                         {
                             "step": ctx_step,
                             "passed": bool(ctx_res.get("passed")),
                             "seconds": ctx_res.get("seconds", 0.0),
-                            "detail": repo.short(
-                                ctx_res.get("answer") or (ctx_res.get("errors") or ["failed"])[0], 120
-                            ),
+                            "detail": repo.short(ctx_detail, 120),
                         }
                     )
     passed = all(s["passed"] for s in steps)

@@ -1091,3 +1091,68 @@ def test_verify_fails_when_specialist_tools_denied(checkout, monkeypatch):
     orch_step = next(s for s in result["steps"] if s["step"] == "support-assistant")
     assert orch_step["passed"] is False
 
+
+def test_verify_fails_when_orchestrator_answer_indicates_tool_denial(checkout, monkeypatch):
+    monkeypatch.setattr(runtime, "test_gateway", lambda *a, **k: {"passed": True, "ok": 1, "failed": 0, "hosts": []})
+    monkeypatch.setattr(
+        runtime,
+        "verify_registry_egress",
+        lambda *a, **k: {"env": "dev", "passed": True, "ok": 1, "failed": 0, "checks": []},
+    )
+    monkeypatch.setattr(
+        runtime,
+        "verify_catalog_drift",
+        lambda *a, **k: {
+            "env": "dev",
+            "step": {"step": "catalog-drift", "passed": True, "warning": False, "seconds": 0.1, "detail": "no drift"},
+        },
+    )
+
+    async def fake_query(_root, env, agent, message, *, timeout=300.0, session=None):
+        if agent == "order-ops-specialist":
+            return {
+                "env": env,
+                "agent": agent,
+                "passed": True,
+                "tool_errors": 0,
+                "answer": "Order ORD-2026-4102 is eligible.",
+                "seconds": 0.1,
+            }
+        return {
+            "env": env,
+            "agent": agent,
+            "passed": True,
+            "tool_errors": 0,
+            "answer": "Access denied when checking order details.",
+            "seconds": 0.1,
+        }
+
+    monkeypatch.setattr(runtime, "query_agent", fake_query)
+
+    result = asyncio.run(runtime.verify(checkout, "dev", scenario="store"))
+    assert result["passed"] is False
+    assert result["queries"]["support-assistant"]["passed"] is False
+    orch_step = next(s for s in result["steps"] if s["step"] == "support-assistant")
+    assert orch_step["passed"] is False
+
+
+def test_query_agent_fails_on_tool_errors(checkout, monkeypatch):
+    from esmeralda import query as q
+
+    async def fake_run(_config, _request, report, *, url=None, engine=None):
+        report.adk_event({"author": "root", "content": {"parts": [{"function_call": {"name": "lookup", "args": {}}}]}})
+        report.adk_event(
+            {
+                "author": "root",
+                "content": {"parts": [{"function_response": {"name": "lookup", "response": {"isError": True}}}]},
+            }
+        )
+        report.adk_event({"author": "root", "content": {"parts": [{"text": "Lookup failed."}]}})
+
+    monkeypatch.setattr(q, "run", fake_run)
+    result = asyncio.run(runtime.query_agent(checkout, "dev", "support-assistant", "hi"))
+    assert result["passed"] is False
+    assert result["tool_errors"] == 1
+    assert "1 tool call(s) returned an error" in result["problems"][0]
+
+
