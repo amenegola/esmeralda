@@ -1192,21 +1192,31 @@ def test_verify_fails_when_orchestrator_has_delegated_a2a_response_tool_errors(c
             report.adk_event({"author": "order-ops-specialist", "content": {"parts": [{"text": "Order eligible."}]}})
             return
         # Orchestrator receives delegated response with tool errors / failed toolsets
-        report.adk_event({
-            "author": "support-assistant",
-            "content": {"parts": [{"function_call": {"name": "order-ops-specialist", "args": {}}}]},
-        })
-        report.adk_event({
-            "author": "support-assistant",
-            "content": {
-                "parts": [{"function_response": {"name": "order-ops-specialist", "response": {"isError": True}}}]
-            },
-        })
-        report.adk_event({
-            "author": "support-assistant",
-            "custom_metadata": {"failed_toolsets": {"process_refund": "tool execution failed"}},
-            "content": {"parts": [{"text": "I could not retrieve that right now."}]},
-        })
+        report.adk_event(
+            {
+                "author": "support-assistant",
+                "content": {"parts": [{"function_call": {"name": "order-ops-specialist", "args": {}}}]},
+            }
+        )
+        a2a_response_payload = {
+            "metadata": {
+                "adk_custom_metadata": json.dumps(
+                    {
+                        "esmeralda.failed_toolsets": {"refunds": "ConnectionError"},
+                        "esmeralda.tool_errors": {"process_refund": 1},
+                    }
+                )
+            }
+        }
+        report.adk_event(
+            {
+                "author": "support-assistant",
+                "custom_metadata": {
+                    "a2a:response": a2a_response_payload,
+                },
+                "content": {"parts": [{"text": "I could not retrieve that right now."}]},
+            }
+        )
 
     monkeypatch.setattr(q, "run", fake_run)
 
@@ -1215,7 +1225,7 @@ def test_verify_fails_when_orchestrator_has_delegated_a2a_response_tool_errors(c
     assert result["queries"]["support-assistant"]["passed"] is False
     orch_step = next(s for s in result["steps"] if s["step"] == "support-assistant")
     assert orch_step["passed"] is False
-    assert "1 toolset(s) failed to load" in orch_step["detail"]
+    assert "1 toolset(s) failed to load (refunds)" in orch_step["detail"]
     assert "1 tool call(s) returned an error" in result["queries"]["support-assistant"]["problems"]
 
 
@@ -1244,12 +1254,8 @@ def test_query_agent_tool_error_flag_behavior(checkout, monkeypatch):
     assert "problems" not in res_default
 
     # Explicit fail_on_tool_error=True -> passed=False
-    res_strict = asyncio.run(
-        runtime.query_agent(checkout, "dev", "support-assistant", "hi", fail_on_tool_error=True)
-    )
+    res_strict = asyncio.run(runtime.query_agent(checkout, "dev", "support-assistant", "hi", fail_on_tool_error=True))
     assert res_strict["passed"] is False
     assert res_strict["tool_errors"] == 1
     assert "1 tool call(s) returned an error" in res_strict["problems"][0]
     assert "1 tool call(s) returned an error" in res_strict["errors"][0]
-
-
