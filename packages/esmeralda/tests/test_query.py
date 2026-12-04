@@ -525,3 +525,85 @@ def test_capture_toolset_failures_keeps_tool_call_tracebacks_and_mutes_load_nois
     assert not any("Failed to get tools from MCP server" in m for m in messages)
     assert not any("Error on session runner task" in m for m in messages)
     assert any("Failed to call tool search: boom" in m for m in messages)
+
+
+def test_remote_failed_toolsets_surface_in_report(tmp_path, monkeypatch):
+    """Remote targets (--url or --engine) surface failed toolsets from ADK SSE events and A2A tasks."""
+    (tmp_path / "agent.yaml").write_text("name: remote-agent\nframework: google-adk\n")
+    config = AgentConfig.load(tmp_path)
+
+    # 1. ADK over HTTP (SSE event stream)
+    async def adk_server(request: httpx.Request) -> httpx.Response:
+        lines = [
+            json.dumps({
+                "author": "root",
+                "custom_metadata": {
+                    "failed_toolsets": {
+                        "dms": "Failed to create MCP session: refused",
+                        "email": "Connection refused",
+                    }
+                },
+                "content": {"parts": [{"text": "tools are unavailable"}]},
+            }),
+            "",
+        ]
+        return httpx.Response(200, text="\n".join(lines))
+
+    monkeypatch.setattr(
+        q, "http_client", lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(adk_server), **kw)
+    )
+    adk_report = report()
+    asyncio.run(q.run(config, q.Query("hi"), adk_report, url="http://localhost:8080"))
+
+    assert list(adk_report.failed_toolsets) == ["dms", "email"]
+    assert adk_report.summary() == 1
+    adk_out = adk_report.stream.getvalue()
+    assert "2 failed to load: dms, email" in adk_out
+    assert "PASSED" not in adk_out and "FAILED" in adk_out
+
+    # 2. A2A over HTTP (A2A task with adk_custom_metadata)
+    a2a_config = AgentConfig(directory=tmp_path, name="remote-a2a-agent", framework="a2a")
+
+    async def a2a_server(request: httpx.Request) -> httpx.Response:
+        path = str(request.url.path)
+        if path.endswith("/v1/card") or path.endswith("/card"):
+            return httpx.Response(
+                200,
+                json={
+                    "name": "remote-a2a-agent",
+                    "description": "test",
+                    "url": "http://localhost:8080",
+                    "version": "1.0.0",
+                    "capabilities": {"streaming": False},
+                    "defaultInputModes": ["text/plain"],
+                    "defaultOutputModes": ["text/plain"],
+                    "skills": [],
+                    "preferredTransport": "HTTP+JSON",
+                },
+            )
+        task = {
+            "id": "task-1",
+            "contextId": "ctx-1",
+            "status": {"state": "completed"},
+            "artifacts": [{"parts": [{"kind": "text", "text": "unable to process with tools"}]}],
+            "metadata": {
+                "adk_custom_metadata": json.dumps({
+                    "failed_toolsets": {"orders": "Failed to create MCP session: refused"}
+                }),
+                "adk_usage_metadata": {"promptTokenCount": 5, "candidatesTokenCount": 2, "totalTokenCount": 7},
+            },
+        }
+        return httpx.Response(200, json=task)
+
+    monkeypatch.setattr(
+        q, "http_client", lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(a2a_server), **kw)
+    )
+    a2a_report = report()
+    asyncio.run(q.run(a2a_config, q.Query("check order"), a2a_report, url="http://localhost:8080"))
+
+    assert list(a2a_report.failed_toolsets) == ["orders"]
+    assert a2a_report.summary() == 1
+    a2a_out = a2a_report.stream.getvalue()
+    assert "1 failed to load: orders" in a2a_out
+    assert "PASSED" not in a2a_out and "FAILED" in a2a_out
+
