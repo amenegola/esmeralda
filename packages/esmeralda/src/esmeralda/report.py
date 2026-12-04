@@ -43,7 +43,9 @@ def _short(value: Any, limit: int = 160) -> str:
 
 
 def _is_tool_error(response: Any) -> bool:
-    return isinstance(response, dict) and bool(response.get("isError") or response.get("error"))
+    return isinstance(response, dict) and bool(
+        response.get("isError") or response.get("is_error") or response.get("error")
+    )
 
 
 def _parse_dict_or_json(val: Any) -> dict[str, Any] | None:
@@ -62,13 +64,19 @@ def _extract_failures_and_errors(
         return None, None
 
     meta: dict[str, Any] | None = None
-    for key in ("custom_metadata", "customMetadata", "adk_custom_metadata"):
+    for key in ("custom_metadata", "customMetadata", "adk_custom_metadata", "metadata"):
         if key in obj:
-            meta = _parse_dict_or_json(obj[key])
-            if meta is not None:
+            parsed = _parse_dict_or_json(obj[key])
+            if isinstance(parsed, dict):
+                if "adk_custom_metadata" in parsed:
+                    adk_inner = _parse_dict_or_json(parsed["adk_custom_metadata"])
+                    if isinstance(adk_inner, dict):
+                        meta = adk_inner
+                        break
+                meta = parsed
                 break
 
-    if meta is None and ("esmeralda.failed_toolsets" in obj or "failed_toolsets" in obj or "a2a:response" in obj):
+    if meta is None and ("esmeralda.failed_toolsets" in obj or "esmeralda.tool_errors" in obj or "a2a:response" in obj):
         meta = obj
 
     if not isinstance(meta, dict):
@@ -77,13 +85,9 @@ def _extract_failures_and_errors(
     failed: dict[str, Any] = {}
     errors: dict[str, Any] = {}
 
-    top_failed = meta.get("esmeralda.failed_toolsets") or meta.get("failed_toolsets")
+    top_failed = meta.get("esmeralda.failed_toolsets")
     if isinstance(top_failed, dict):
         failed.update(top_failed)
-
-    top_errors = meta.get("esmeralda.tool_errors") or meta.get("tool_errors")
-    if isinstance(top_errors, dict):
-        errors.update(top_errors)
 
     a2a_resp = _parse_dict_or_json(meta.get("a2a:response"))
     if isinstance(a2a_resp, dict):
@@ -91,12 +95,17 @@ def _extract_failures_and_errors(
         if isinstance(a2a_meta, dict):
             adk_meta = _parse_dict_or_json(a2a_meta.get("adk_custom_metadata"))
             if isinstance(adk_meta, dict):
-                nested_failed = adk_meta.get("esmeralda.failed_toolsets") or adk_meta.get("failed_toolsets")
+                nested_failed = adk_meta.get("esmeralda.failed_toolsets")
                 if isinstance(nested_failed, dict):
                     failed.update(nested_failed)
-                nested_errors = adk_meta.get("esmeralda.tool_errors") or adk_meta.get("tool_errors")
+                nested_errors = adk_meta.get("esmeralda.tool_errors")
                 if isinstance(nested_errors, dict):
                     errors.update(nested_errors)
+
+    if not ("content" in obj and isinstance(obj.get("content"), dict)):
+        top_errors = meta.get("esmeralda.tool_errors")
+        if isinstance(top_errors, dict):
+            errors.update(top_errors)
 
     return failed or None, errors or None
 
@@ -114,6 +123,7 @@ class Report:
     tool_calls: int = 0
     tool_errors: int = 0
     tool_names: list[str] = field(default_factory=list)
+    delegated_tool_errors: list[str] = field(default_factory=list)
     authors: list[str] = field(default_factory=list)
     answer_author: str | None = None
     answer: str = ""
@@ -167,8 +177,8 @@ class Report:
             for name, count in errors.items():
                 err_count = int(count) if isinstance(count, int) or (isinstance(count, str) and count.isdigit()) else 1
                 self.tool_errors += err_count
-                if str(name) not in self.tool_names:
-                    self.tool_names.append(str(name))
+                if str(name) not in self.delegated_tool_errors:
+                    self.delegated_tool_errors.append(str(name))
 
     def adk_event(self, event: Any) -> None:
         """Handles one ADK event, as a JSON dict (remote) or an Event model dump (in-process)."""
@@ -215,6 +225,13 @@ class Report:
             elif part.get("function_response"):
                 response = part["function_response"]
                 self._tool_result(author, response.get("name"), response.get("response"))
+                resp_obj = response.get("response")
+                if isinstance(resp_obj, dict):
+                    nested_failed, nested_errors = _extract_failures_and_errors(resp_obj)
+                    if nested_failed:
+                        self._record_failed_toolsets(nested_failed, author=author)
+                    if nested_errors:
+                        self._record_tool_errors(nested_errors, author=author)
             elif part.get("text"):
                 if part.get("thought"):
                     self._trace(author, self._c("2", "💭 " + _short(part["text"], 100)))
@@ -237,8 +254,6 @@ class Report:
         author = self._author(_get(task, "metadata", {}).get("adk_author") or "agent")
         if failed:
             self._record_failed_toolsets(failed, author=author)
-        if errors:
-            self._record_tool_errors(errors, author=author)
 
         status = _get(task, "status") or {}
         state = _get(status, "state")
@@ -251,13 +266,18 @@ class Report:
                 kind = meta.get("adk_type") if isinstance(meta, dict) else None
                 if not isinstance(data, dict):
                     continue
-                if kind == "function_call":
+                if kind == "function_call" or (kind is None and "args" in data):
                     self.tool_calls += 1
                     name, args = data.get("name"), data.get("args") or {}
                     self.tool_names.append(str(name))
                     self._trace(author, self._c("33", f"→ {name}") + self._c("2", f"({_short(args, 100)})"))
-                elif kind == "function_response":
+                elif kind == "function_response" or (kind is None and "response" in data):
                     self._tool_result(author, data.get("name"), data.get("response"))
+
+        if errors and self.tool_errors == 0:
+            self._record_tool_errors(errors, author=author)
+            if self.tool_calls == 0:
+                self.tool_calls += sum(int(c) for c in errors.values() if isinstance(c, int) or str(c).isdigit())
 
         usage = (_get(task, "metadata") or {}).get("adk_usage_metadata") or {}
         self.tokens["prompt"] += int(usage.get("promptTokenCount") or 0)

@@ -600,7 +600,7 @@ def test_remote_failed_toolsets_surface_in_report(tmp_path, monkeypatch):
                 {
                     "author": "root",
                     "custom_metadata": {
-                        "failed_toolsets": {
+                        "esmeralda.failed_toolsets": {
                             "dms": "Failed to create MCP session: refused",
                             "email": "Connection refused",
                         }
@@ -651,7 +651,7 @@ def test_remote_failed_toolsets_surface_in_report(tmp_path, monkeypatch):
             "artifacts": [{"parts": [{"text": "unable to process with tools"}]}],
             "metadata": {
                 "adk_custom_metadata": json.dumps(
-                    {"failed_toolsets": {"orders": "Failed to create MCP session: refused"}}
+                    {"esmeralda.failed_toolsets": {"orders": "Failed to create MCP session: refused"}}
                 ),
                 "adk_usage_metadata": {"promptTokenCount": 5, "candidatesTokenCount": 2, "totalTokenCount": 7},
             },
@@ -979,12 +979,14 @@ def test_multi_event_a2a_server_propagates_failed_toolsets_and_tool_errors(tmp_p
 def test_remote_a2a_agent_delegation_in_separate_context_propagates_failures_over_the_wire(tmp_path, monkeypatch):
     """RemoteA2aAgent delegation across isolated contexts propagates toolset failures and errors over wire."""
     import contextvars
+
     from a2a.server.apps import A2ARESTFastAPIApplication
     from a2a.server.request_handlers import DefaultRequestHandler
     from a2a.server.tasks import InMemoryTaskStore
     from a2a.types import AgentCapabilities, AgentCard
     from google.adk.a2a.executor.a2a_agent_executor import A2aAgentExecutor
     from google.adk.agents import Agent
+    from google.adk.agents.remote_a2a_agent import RemoteA2aAgent
     from google.adk.models.base_llm import BaseLlm
     from google.adk.models.llm_response import LlmResponse
     from google.adk.runners import Runner
@@ -993,7 +995,6 @@ def test_remote_a2a_agent_delegation_in_separate_context_propagates_failures_ove
     from google.genai import types
 
     import esmeralda
-    from google.adk.agents.remote_a2a_agent import RemoteA2aAgent
 
     class SpecialistBrokenToolset(BaseToolset):
         async def get_tools(self, readonly_context=None):
@@ -1027,9 +1028,7 @@ def test_remote_a2a_agent_delegation_in_separate_context_propagates_failures_ove
         tools=[SpecialistBrokenToolset(tool_name_prefix="specialist_orders"), failing_tool],
     )
     specialist_app = esmeralda.create_app(specialist_agent)
-    specialist_executor = A2aAgentExecutor(
-        runner=Runner(app=specialist_app, session_service=InMemorySessionService())
-    )
+    specialist_executor = A2aAgentExecutor(runner=Runner(app=specialist_app, session_service=InMemorySessionService()))
     specialist_card = AgentCard(
         name="specialist-agent",
         description="specialist",
@@ -1041,12 +1040,8 @@ def test_remote_a2a_agent_delegation_in_separate_context_propagates_failures_ove
         skills=[],
         preferred_transport="HTTP+JSON",
     )
-    specialist_handler = DefaultRequestHandler(
-        agent_executor=specialist_executor, task_store=InMemoryTaskStore()
-    )
-    specialist_asgi = A2ARESTFastAPIApplication(
-        agent_card=specialist_card, http_handler=specialist_handler
-    ).build()
+    specialist_handler = DefaultRequestHandler(agent_executor=specialist_executor, task_store=InMemoryTaskStore())
+    specialist_asgi = A2ARESTFastAPIApplication(agent_card=specialist_card, http_handler=specialist_handler).build()
 
     specialist_transport = httpx.ASGITransport(app=specialist_asgi)
 
@@ -1079,7 +1074,7 @@ def test_remote_a2a_agent_delegation_in_separate_context_propagates_failures_ove
                         parts=[
                             types.Part(
                                 function_call=types.FunctionCall(
-                                    name="specialist_agent", args={"request": "do task"}
+                                    name="transfer_to_agent", args={"agent_name": "specialist_agent"}
                                 )
                             )
                         ],
@@ -1090,12 +1085,10 @@ def test_remote_a2a_agent_delegation_in_separate_context_propagates_failures_ove
                     content=types.Content(role="model", parts=[types.Part(text="orchestrator finished")]),
                 )
 
-    from google.adk.tools.agent_tool import AgentTool
-
     orchestrator_agent = Agent(
         name="orchestrator_agent",
         model=OrchestratorLlm(),
-        tools=[AgentTool(agent=remote_spec)],
+        sub_agents=[remote_spec],
     )
     orchestrator_app = esmeralda.create_app(orchestrator_agent)
     orchestrator_sessions = InMemorySessionService()
@@ -1182,7 +1175,9 @@ def test_tool_returning_is_error_counted_in_process_and_direct_a2a(tmp_path, mon
     assert r_in_proc.tool_errors == 1
 
     # 2. Direct A2A test
-    executor = A2aAgentExecutor(runner=Runner(app=app, session_service=InMemorySessionService()))
+    a2a_agent = Agent(name="error_tool_agent", model=ToolCallLlm(), tools=[failing_is_error_tool])
+    a2a_app = esmeralda.create_app(a2a_agent)
+    executor = A2aAgentExecutor(runner=Runner(app=a2a_app, session_service=InMemorySessionService()))
     card = AgentCard(
         name="error-tool-agent",
         description="test",
@@ -1261,4 +1256,3 @@ def test_strict_namespaced_keys_and_no_double_counting():
     assert r2.tool_errors == 1  # Exactly 1, not 2
     assert r2.tool_names == ["my_tool"]
     assert r2.delegated_tool_errors == []
-
