@@ -25,6 +25,8 @@ Per invocation it:
 * emits ``esmeralda.usage`` records (``contracts/usage-event.schema.json``): one ``llm.call`` per
   model response (token usage incl. cached and reasoning tokens), one ``tool.call`` per tool call
   (status, duration), and one ``agent.invocation`` per run (latency, token roll-up);
+* captures toolset load failures and tool errors per invocation and attaches them as structured
+  metadata (``esmeralda.failed_toolsets``, ``esmeralda.tool_errors``) to events;
 * while Layer 4 still keys on them, also emits the legacy ``genai_token_consumption`` and
   ``mcp_tool_execution`` events (``ESMERALDA_LEGACY_TELEMETRY_EVENTS=false`` turns them off).
 
@@ -57,6 +59,7 @@ logger = logging.getLogger(__name__)
 
 # Bounds the per-invocation bookkeeping if a run never reaches after_run (interrupted or aborted).
 _MAX_TRACKED = 1024
+_MAX_METADATA_ENTRIES = 32
 
 LEGACY_EVENTS_ENV = "ESMERALDA_LEGACY_TELEMETRY_EVENTS"
 
@@ -73,6 +76,26 @@ _LLM_AGENT_LOGGERS = (
 _current_toolset_failures: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
     "_current_toolset_failures", default=None
 )
+_current_tool_errors: contextvars.ContextVar[dict[str, int] | None] = contextvars.ContextVar(
+    "_current_tool_errors", default=None
+)
+
+
+def _clean_toolset_reason(exc: Any) -> str:
+    if isinstance(exc, BaseException):
+        return type(exc).__name__
+    text = str(exc).strip()
+    if not text:
+        return "failed to load"
+    if m := re.match(r"^([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception))(?::\s*.*)?$", text):
+        return m.group(1)
+    # Remove query parameters from any URLs (e.g. ?api_key=... or ?token=...)
+    text = re.sub(r"(https?://[^\s?#]+)\?[^\s)]*", r"\1", text)
+    # Remove any sensitive userinfo (user:pass@host)
+    text = re.sub(r"https?://[^/@\s]+@", "https://", text)
+    text = user_credential.redact(text)
+    text = " ".join(text.split())
+    return text[:200] if len(text) > 200 else text
 
 
 def _parse_toolset_failure(record: logging.LogRecord) -> tuple[str, str, str] | None:
@@ -80,14 +103,14 @@ def _parse_toolset_failure(record: logging.LogRecord) -> tuple[str, str, str] | 
     if isinstance(args, tuple) and len(args) >= 4 and "will run without the tools from toolset" in str(record.msg):
         agent, cls_name, prefix_part, exc = args[0], args[1], str(args[2]), args[3]
         prefix = prefix_part[len(" (prefix ") : -1].strip("'\"") if prefix_part.startswith(" (prefix ") else ""
-        reason = str(exc).strip() or (type(exc).__name__ if isinstance(exc, BaseException) else str(cls_name))
+        reason = _clean_toolset_reason(exc)
         return str(agent), prefix or str(cls_name), reason
 
     match = _TOOLSET_FAILURE_RE.match(record.getMessage())
     if match is None:
         return None
     name = match.group("prefix") or match.group("cls")
-    reason = match.group("reason").strip() or match.group("cls")
+    reason = _clean_toolset_reason(match.group("reason"))
     return match.group("agent"), name, reason
 
 
@@ -97,11 +120,14 @@ class _PluginToolsetFailureFilter(logging.Filter):
         if parsed is not None:
             _agent, toolset_name, reason = parsed
             current = _current_toolset_failures.get()
-            if current is not None:
+            if current is not None and toolset_name not in current and len(current) < _MAX_METADATA_ENTRIES:
                 current[toolset_name] = reason
         return True
 
 
+# Register the logging filter on ADK LLM agent loggers at import time so toolset
+# load failures occurring during agent initialization or invocation are captured
+# in the active ContextVar for telemetry propagation without modifying ADK internals.
 _PLUGIN_TOOLSET_FILTER = _PluginToolsetFailureFilter()
 for _logger_name in _LLM_AGENT_LOGGERS:
     logging.getLogger(_logger_name).addFilter(_PLUGIN_TOOLSET_FILTER)
@@ -118,6 +144,8 @@ class _Run:
     cached_tokens: int = 0
     reasoning_tokens: int = 0
     model_errors: list[str] = field(default_factory=list)
+    emitted_toolset_failures: set[str] = field(default_factory=set)
+    emitted_tool_errors: dict[str, int] = field(default_factory=dict)
 
 
 class EsmeraldaTelemetryPlugin(BasePlugin):
@@ -139,6 +167,9 @@ class EsmeraldaTelemetryPlugin(BasePlugin):
             legacy_events = os.environ.get(LEGACY_EVENTS_ENV, "true").strip().lower() not in {"0", "false", "no", "off"}
         self._legacy_events = legacy_events
         self._baggage_tokens: OrderedDict[str, object] = OrderedDict()
+        self._context_tokens: OrderedDict[str, tuple[contextvars.Token | None, contextvars.Token | None]] = (
+            OrderedDict()
+        )
         self._tool_starts: OrderedDict[str, float] = OrderedDict()
         self._model_starts: OrderedDict[str, tuple[float, str | None]] = OrderedDict()
         self._runs: OrderedDict[str, _Run] = OrderedDict()
@@ -155,7 +186,15 @@ class EsmeraldaTelemetryPlugin(BasePlugin):
 
     async def before_run_callback(self, *, invocation_context: Any) -> None:
         lifecycle.finalize(self._finalize_steps)
-        _current_toolset_failures.set({})
+        tf_token = None
+        if _current_toolset_failures.get() is None:
+            tf_token = _current_toolset_failures.set({})
+        te_token = None
+        if _current_tool_errors.get() is None:
+            te_token = _current_tool_errors.set({})
+        if tf_token is not None or te_token is not None:
+            _remember(self._context_tokens, invocation_context.invocation_id, (tf_token, te_token))
+
         caller = context.from_invocation(invocation_context)
         if caller:
             _remember(self._baggage_tokens, invocation_context.invocation_id, context.attach_baggage(caller))
@@ -176,14 +215,43 @@ class EsmeraldaTelemetryPlugin(BasePlugin):
         return None
 
     async def on_event_callback(self, *, invocation_context: Any, event: Any) -> Any:
-        failures = _current_toolset_failures.get()
-        if failures:
-            if getattr(event, "custom_metadata", None) is None:
-                event.custom_metadata = {}
-            if "failed_toolsets" not in event.custom_metadata:
-                event.custom_metadata["failed_toolsets"] = dict(failures)
-            else:
-                event.custom_metadata["failed_toolsets"].update(failures)
+        try:
+            failures = _current_toolset_failures.get()
+            errors = _current_tool_errors.get()
+            run = self._run_for(invocation_context)
+
+            new_failures: dict[str, str] = {}
+            if failures:
+                emitted_f = run.emitted_toolset_failures if run is not None else set()
+                for k, v in failures.items():
+                    if k not in emitted_f:
+                        new_failures[k] = v
+                        emitted_f.add(k)
+
+            new_errors: dict[str, int] = {}
+            if errors:
+                emitted_e = run.emitted_tool_errors if run is not None else {}
+                for k, v in errors.items():
+                    prev = emitted_e.get(k, 0)
+                    if v > prev:
+                        new_errors[k] = v - prev
+                        emitted_e[k] = v
+
+            if new_failures or new_errors:
+                if getattr(event, "custom_metadata", None) is None:
+                    event.custom_metadata = {}
+                if new_failures:
+                    if "esmeralda.failed_toolsets" not in event.custom_metadata:
+                        event.custom_metadata["esmeralda.failed_toolsets"] = new_failures
+                    elif isinstance(event.custom_metadata["esmeralda.failed_toolsets"], dict):
+                        event.custom_metadata["esmeralda.failed_toolsets"].update(new_failures)
+                if new_errors:
+                    if "esmeralda.tool_errors" not in event.custom_metadata:
+                        event.custom_metadata["esmeralda.tool_errors"] = new_errors
+                    elif isinstance(event.custom_metadata["esmeralda.tool_errors"], dict):
+                        event.custom_metadata["esmeralda.tool_errors"].update(new_errors)
+        except Exception:
+            logger.exception("Failed to attach metadata to event")
         return None
 
     async def after_run_callback(self, *, invocation_context: Any) -> None:
@@ -206,7 +274,13 @@ class EsmeraldaTelemetryPlugin(BasePlugin):
         except Exception:
             logger.exception("Failed to emit invocation telemetry")
         finally:
-            _current_toolset_failures.set(None)
+            tokens = self._context_tokens.pop(invocation_context.invocation_id, None)
+            if tokens is not None:
+                tf_tok, te_tok = tokens
+                if tf_tok is not None:
+                    _current_toolset_failures.reset(tf_tok)
+                if te_tok is not None:
+                    _current_tool_errors.reset(te_tok)
             context.detach_baggage(self._baggage_tokens.pop(invocation_context.invocation_id, None))
 
     # ---- tools ----------------------------------------------------------------------------
@@ -224,6 +298,13 @@ class EsmeraldaTelemetryPlugin(BasePlugin):
     async def on_tool_error_callback(
         self, *, tool: Any, tool_args: dict[str, Any], tool_context: Any, error: Exception
     ) -> None:
+        tool_name = str(getattr(tool, "name", "unknown_tool"))
+        current = _current_tool_errors.get()
+        if current is not None:
+            if tool_name in current:
+                current[tool_name] += 1
+            elif len(current) < _MAX_METADATA_ENTRIES:
+                current[tool_name] = 1
         self._emit_tool(tool, tool_context, status="ERROR", error=error)
         return None
 

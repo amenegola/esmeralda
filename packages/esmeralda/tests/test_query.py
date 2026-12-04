@@ -398,6 +398,7 @@ def test_a2a_url_target_with_broken_toolset_fails_and_names_toolset(tmp_path, mo
     from google.adk.sessions import InMemorySessionService
     from google.adk.tools.base_toolset import BaseToolset
     from google.genai import types
+
     import esmeralda
 
     class BrokenToolset(BaseToolset):
@@ -594,16 +595,18 @@ def test_remote_failed_toolsets_surface_in_report(tmp_path, monkeypatch):
     # 1. ADK over HTTP (SSE event stream)
     async def adk_server(request: httpx.Request) -> httpx.Response:
         lines = [
-            json.dumps({
-                "author": "root",
-                "custom_metadata": {
-                    "failed_toolsets": {
-                        "dms": "Failed to create MCP session: refused",
-                        "email": "Connection refused",
-                    }
-                },
-                "content": {"parts": [{"text": "tools are unavailable"}]},
-            }),
+            json.dumps(
+                {
+                    "author": "root",
+                    "custom_metadata": {
+                        "failed_toolsets": {
+                            "dms": "Failed to create MCP session: refused",
+                            "email": "Connection refused",
+                        }
+                    },
+                    "content": {"parts": [{"text": "tools are unavailable"}]},
+                }
+            ),
             "",
         ]
         return httpx.Response(200, text="\n".join(lines))
@@ -646,9 +649,9 @@ def test_remote_failed_toolsets_surface_in_report(tmp_path, monkeypatch):
             "status": {"state": "TASK_STATE_COMPLETED"},
             "artifacts": [{"parts": [{"text": "unable to process with tools"}]}],
             "metadata": {
-                "adk_custom_metadata": json.dumps({
-                    "failed_toolsets": {"orders": "Failed to create MCP session: refused"}
-                }),
+                "adk_custom_metadata": json.dumps(
+                    {"failed_toolsets": {"orders": "Failed to create MCP session: refused"}}
+                ),
                 "adk_usage_metadata": {"promptTokenCount": 5, "candidatesTokenCount": 2, "totalTokenCount": 7},
             },
         }
@@ -669,7 +672,6 @@ def test_remote_failed_toolsets_surface_in_report(tmp_path, monkeypatch):
 
 def test_failed_toolset_redacts_urls_and_secret_query_strings():
     """Failed toolset metadata contains only the exception class or redacted reason, never raw query strings/secrets."""
-    import esmeralda
     from google.adk.agents import Agent
     from google.adk.models.base_llm import BaseLlm
     from google.adk.models.llm_response import LlmResponse
@@ -677,6 +679,8 @@ def test_failed_toolset_redacts_urls_and_secret_query_strings():
     from google.adk.sessions import InMemorySessionService
     from google.adk.tools.base_toolset import BaseToolset
     from google.genai import types
+
+    import esmeralda
 
     class SecretToolset(BaseToolset):
         async def get_tools(self, readonly_context=None):
@@ -731,7 +735,6 @@ def test_failed_toolset_redacts_urls_and_secret_query_strings():
 
 def test_nested_agent_tool_and_a2a_metadata_surface_in_report():
     """Nested AgentTool sub-agent toolset failures and tool errors surface on outer events without resetting."""
-    import esmeralda
     from google.adk.agents import Agent
     from google.adk.models.base_llm import BaseLlm
     from google.adk.models.llm_response import LlmResponse
@@ -740,6 +743,8 @@ def test_nested_agent_tool_and_a2a_metadata_surface_in_report():
     from google.adk.tools.agent_tool import AgentTool
     from google.adk.tools.base_toolset import BaseToolset
     from google.genai import types
+
+    import esmeralda
 
     class InnerBrokenToolset(BaseToolset):
         async def get_tools(self, readonly_context=None):
@@ -822,19 +827,23 @@ def test_delegated_a2a_response_metadata_surfaces_in_report():
     r = report()
     a2a_response_payload = {
         "metadata": {
-            "adk_custom_metadata": json.dumps({
-                "esmeralda.failed_toolsets": {"refunds": "ConnectionError"},
-                "esmeralda.tool_errors": {"process_refund": 1},
-            })
+            "adk_custom_metadata": json.dumps(
+                {
+                    "esmeralda.failed_toolsets": {"refunds": "ConnectionError"},
+                    "esmeralda.tool_errors": {"process_refund": 1},
+                }
+            )
         }
     }
-    r.adk_event({
-        "author": "support_assistant",
-        "custom_metadata": {
-            "a2a:response": a2a_response_payload,
-        },
-        "content": {"parts": [{"text": "delegated call failed"}]},
-    })
+    r.adk_event(
+        {
+            "author": "support_assistant",
+            "custom_metadata": {
+                "a2a:response": a2a_response_payload,
+            },
+            "content": {"parts": [{"text": "delegated call failed"}]},
+        }
+    )
 
     assert list(r.failed_toolsets) == ["refunds"]
     assert r.tool_errors == 1
@@ -843,7 +852,6 @@ def test_delegated_a2a_response_metadata_surfaces_in_report():
 
 def test_adk_sse_real_plugin_output_surfaces_in_report():
     """Real ADK Runner + EsmeraldaTelemetryPlugin output model_dump feeds into Report.adk_event."""
-    import esmeralda
     from google.adk.agents import Agent
     from google.adk.models.base_llm import BaseLlm
     from google.adk.models.llm_response import LlmResponse
@@ -851,6 +859,8 @@ def test_adk_sse_real_plugin_output_surfaces_in_report():
     from google.adk.sessions import InMemorySessionService
     from google.adk.tools.base_toolset import BaseToolset
     from google.genai import types
+
+    import esmeralda
 
     class BrokenToolset(BaseToolset):
         async def get_tools(self, readonly_context=None):
@@ -887,5 +897,3 @@ def test_adk_sse_real_plugin_output_surfaces_in_report():
 
     assert list(rep.failed_toolsets) == ["failing_mcp"]
     assert rep.summary() == 1
-
-

@@ -46,24 +46,59 @@ def _is_tool_error(response: Any) -> bool:
     return isinstance(response, dict) and bool(response.get("isError") or response.get("error"))
 
 
-def _extract_failed_toolsets(obj: Any) -> Any:
+def _parse_dict_or_json(val: Any) -> dict[str, Any] | None:
+    if isinstance(val, str):
+        try:
+            val = json.loads(val)
+        except Exception:
+            return None
+    return val if isinstance(val, dict) else None
+
+
+def _extract_failures_and_errors(
+    obj: Any,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     if not isinstance(obj, dict):
-        return None
-    if "failed_toolsets" in obj:
-        return obj["failed_toolsets"]
-    for key in ("custom_metadata", "adk_custom_metadata", "metadata"):
-        val = obj.get(key)
-        if isinstance(val, str):
-            try:
-                val = json.loads(val)
-            except Exception:
-                val = None
-        if isinstance(val, dict) and "failed_toolsets" in val:
-            return val["failed_toolsets"]
-    state_delta = obj.get("actions", {}).get("state_delta") if isinstance(obj.get("actions"), dict) else None
-    if isinstance(state_delta, dict) and "failed_toolsets" in state_delta:
-        return state_delta["failed_toolsets"]
-    return None
+        return None, None
+
+    meta: dict[str, Any] | None = None
+    for key in ("custom_metadata", "customMetadata", "adk_custom_metadata"):
+        if key in obj:
+            meta = _parse_dict_or_json(obj[key])
+            if meta is not None:
+                break
+
+    if meta is None and ("esmeralda.failed_toolsets" in obj or "failed_toolsets" in obj or "a2a:response" in obj):
+        meta = obj
+
+    if not isinstance(meta, dict):
+        return None, None
+
+    failed: dict[str, Any] = {}
+    errors: dict[str, Any] = {}
+
+    top_failed = meta.get("esmeralda.failed_toolsets") or meta.get("failed_toolsets")
+    if isinstance(top_failed, dict):
+        failed.update(top_failed)
+
+    top_errors = meta.get("esmeralda.tool_errors") or meta.get("tool_errors")
+    if isinstance(top_errors, dict):
+        errors.update(top_errors)
+
+    a2a_resp = _parse_dict_or_json(meta.get("a2a:response"))
+    if isinstance(a2a_resp, dict):
+        a2a_meta = a2a_resp.get("metadata")
+        if isinstance(a2a_meta, dict):
+            adk_meta = _parse_dict_or_json(a2a_meta.get("adk_custom_metadata"))
+            if isinstance(adk_meta, dict):
+                nested_failed = adk_meta.get("esmeralda.failed_toolsets") or adk_meta.get("failed_toolsets")
+                if isinstance(nested_failed, dict):
+                    failed.update(nested_failed)
+                nested_errors = adk_meta.get("esmeralda.tool_errors") or adk_meta.get("tool_errors")
+                if isinstance(nested_errors, dict):
+                    errors.update(nested_errors)
+
+    return failed or None, errors or None
 
 
 @dataclass
@@ -116,7 +151,7 @@ class Report:
 
     # ---- ADK events -----------------------------------------------------------------------
 
-    def _record_failed_toolsets(self, failed: Any, author: str | None = None) -> None:
+    def _record_failed_toolsets(self, failed: dict[str, Any], author: str | None = None) -> None:
         if isinstance(failed, dict):
             for name, reason in failed.items():
                 if isinstance(reason, dict):
@@ -126,18 +161,14 @@ class Report:
                     r_text = str(reason)
                     agent = author
                 self.toolset_failure(str(name), r_text, agent=agent)
-        elif isinstance(failed, list):
-            for item in failed:
-                if isinstance(item, dict):
-                    self.toolset_failure(
-                        str(item.get("name")),
-                        str(item.get("reason", "failed to load")),
-                        agent=item.get("agent") or author,
-                    )
-                elif isinstance(item, (list, tuple)) and len(item) >= 2:
-                    self.toolset_failure(str(item[0]), str(item[1]), agent=author)
-                elif isinstance(item, str):
-                    self.toolset_failure(item, "failed to load", agent=author)
+
+    def _record_tool_errors(self, errors: dict[str, Any], author: str | None = None) -> None:
+        if isinstance(errors, dict):
+            for name, count in errors.items():
+                err_count = int(count) if isinstance(count, int) or (isinstance(count, str) and count.isdigit()) else 1
+                self.tool_errors += err_count
+                if str(name) not in self.tool_names:
+                    self.tool_names.append(str(name))
 
     def adk_event(self, event: Any) -> None:
         """Handles one ADK event, as a JSON dict (remote) or an Event model dump (in-process)."""
@@ -148,9 +179,11 @@ class Report:
             self._trace("?", self._c("2", _short(str(event))))
             return
 
-        failed = _extract_failed_toolsets(event)
+        failed, errors = _extract_failures_and_errors(event)
         if failed:
             self._record_failed_toolsets(failed, author=event.get("author"))
+        if errors:
+            self._record_tool_errors(errors, author=event.get("author"))
 
         if event.get("error") or event.get("error_code"):
             self.errors.append(event)
@@ -200,17 +233,17 @@ class Report:
             self.line(self._c("2", f"  [raw] {json.dumps(task, default=str)}"))
 
         metadata = _get(task, "metadata") or {}
-        failed = _extract_failed_toolsets(metadata if isinstance(metadata, dict) else {})
-        if not failed and isinstance(task, dict):
-            failed = _extract_failed_toolsets(task)
+        failed, errors = _extract_failures_and_errors(metadata if isinstance(metadata, dict) else task)
+        author = self._author(_get(task, "metadata", {}).get("adk_author") or "agent")
         if failed:
-            self._record_failed_toolsets(failed, author=_get(task, "metadata", {}).get("adk_author") or "agent")
+            self._record_failed_toolsets(failed, author=author)
+        if errors:
+            self._record_tool_errors(errors, author=author)
 
         status = _get(task, "status") or {}
         state = _get(status, "state")
         self.task_state = str(getattr(state, "value", state) or "unknown")
 
-        author = self._author(_get(task, "metadata", {}).get("adk_author") or "agent")
         for message in _get(task, "history") or []:
             for part in _get(message, "parts") or []:
                 part = _get(part, "root", part)
