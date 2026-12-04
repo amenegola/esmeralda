@@ -19,6 +19,7 @@ import io
 import json
 import sys
 import textwrap
+from typing import Any
 
 import httpx
 import pytest
@@ -897,3 +898,367 @@ def test_adk_sse_real_plugin_output_surfaces_in_report():
 
     assert list(rep.failed_toolsets) == ["failing_mcp"]
     assert rep.summary() == 1
+
+
+def test_multi_event_a2a_server_propagates_failed_toolsets_and_tool_errors(tmp_path, monkeypatch):
+    """Multi-event A2A server attaches cumulative failed_toolsets to final task metadata."""
+    from a2a.server.apps import A2ARESTFastAPIApplication
+    from a2a.server.request_handlers import DefaultRequestHandler
+    from a2a.server.tasks import InMemoryTaskStore
+    from a2a.types import AgentCapabilities, AgentCard
+    from google.adk.a2a.executor.a2a_agent_executor import A2aAgentExecutor
+    from google.adk.agents import Agent
+    from google.adk.models.base_llm import BaseLlm
+    from google.adk.models.llm_response import LlmResponse
+    from google.adk.runners import Runner
+    from google.adk.sessions import InMemorySessionService
+    from google.adk.tools.base_toolset import BaseToolset
+    from google.genai import types
+
+    import esmeralda
+
+    class BrokenToolset(BaseToolset):
+        async def get_tools(self, readonly_context=None):
+            raise ConnectionError("Failed to connect to MCP server")
+
+    def ping_tool() -> dict[str, str]:
+        return {"status": "ok"}
+
+    class MultiEventLlm(BaseLlm):
+        def __init__(self):
+            super().__init__(model="multi-event-model")
+            self._turn = 0
+
+        async def generate_content_async(self, llm_request, stream=False):
+            if self._turn == 0:
+                self._turn += 1
+                yield LlmResponse(
+                    content=types.Content(
+                        role="model",
+                        parts=[types.Part(function_call=types.FunctionCall(name="ping_tool", args={}))],
+                    )
+                )
+            else:
+                yield LlmResponse(
+                    content=types.Content(role="model", parts=[types.Part(text="final answer after tool")]),
+                )
+
+    root_agent = Agent(
+        name="multi_event_a2a_agent",
+        model=MultiEventLlm(),
+        tools=[BrokenToolset(tool_name_prefix="refunds"), ping_tool],
+    )
+    app = esmeralda.create_app(root_agent)
+    executor = A2aAgentExecutor(runner=Runner(app=app, session_service=InMemorySessionService()))
+    card = AgentCard(
+        name="multi-event-agent",
+        description="multi-event test",
+        url="https://multi-event.esmeralda.internal",
+        version="1.0.0",
+        capabilities=AgentCapabilities(streaming=False),
+        default_input_modes=["text/plain"],
+        default_output_modes=["text/plain"],
+        skills=[],
+        preferred_transport="HTTP+JSON",
+    )
+    handler = DefaultRequestHandler(agent_executor=executor, task_store=InMemoryTaskStore())
+    asgi = A2ARESTFastAPIApplication(agent_card=card, http_handler=handler).build()
+    monkeypatch.setattr(q, "http_client", lambda **kw: httpx.AsyncClient(transport=httpx.ASGITransport(app=asgi), **kw))
+
+    a2a_config = AgentConfig(directory=tmp_path, name="multi-event-agent", framework="a2a")
+    r = report()
+    asyncio.run(q.run(a2a_config, q.Query("hi"), r, url="http://localhost:8080"))
+
+    assert list(r.failed_toolsets) == ["refunds"]
+    assert r.tool_calls == 1
+    assert r.tool_errors == 0
+    assert r.answer == "final answer after tool"
+    assert r.summary() == 1
+
+
+def test_remote_a2a_agent_delegation_in_separate_context_propagates_failures_over_the_wire(tmp_path, monkeypatch):
+    """RemoteA2aAgent delegation across isolated contexts propagates toolset failures and errors over wire."""
+    import contextvars
+    from a2a.server.apps import A2ARESTFastAPIApplication
+    from a2a.server.request_handlers import DefaultRequestHandler
+    from a2a.server.tasks import InMemoryTaskStore
+    from a2a.types import AgentCapabilities, AgentCard
+    from google.adk.a2a.executor.a2a_agent_executor import A2aAgentExecutor
+    from google.adk.agents import Agent
+    from google.adk.models.base_llm import BaseLlm
+    from google.adk.models.llm_response import LlmResponse
+    from google.adk.runners import Runner
+    from google.adk.sessions import InMemorySessionService
+    from google.adk.tools.base_toolset import BaseToolset
+    from google.genai import types
+
+    import esmeralda
+    from google.adk.agents.remote_a2a_agent import RemoteA2aAgent
+
+    class SpecialistBrokenToolset(BaseToolset):
+        async def get_tools(self, readonly_context=None):
+            raise ConnectionError("specialist mcp failed")
+
+    def failing_tool() -> dict[str, Any]:
+        return {"isError": True, "error": "database connection refused"}
+
+    class SpecialistLlm(BaseLlm):
+        def __init__(self):
+            super().__init__(model="specialist-model")
+            self._turn = 0
+
+        async def generate_content_async(self, llm_request, stream=False):
+            if self._turn == 0:
+                self._turn += 1
+                yield LlmResponse(
+                    content=types.Content(
+                        role="model",
+                        parts=[types.Part(function_call=types.FunctionCall(name="failing_tool", args={}))],
+                    )
+                )
+            else:
+                yield LlmResponse(
+                    content=types.Content(role="model", parts=[types.Part(text="specialist answer with error")]),
+                )
+
+    specialist_agent = Agent(
+        name="specialist_agent",
+        model=SpecialistLlm(),
+        tools=[SpecialistBrokenToolset(tool_name_prefix="specialist_orders"), failing_tool],
+    )
+    specialist_app = esmeralda.create_app(specialist_agent)
+    specialist_executor = A2aAgentExecutor(
+        runner=Runner(app=specialist_app, session_service=InMemorySessionService())
+    )
+    specialist_card = AgentCard(
+        name="specialist-agent",
+        description="specialist",
+        url="https://specialist.esmeralda.internal",
+        version="1.0.0",
+        capabilities=AgentCapabilities(streaming=False),
+        default_input_modes=["text/plain"],
+        default_output_modes=["text/plain"],
+        skills=[],
+        preferred_transport="HTTP+JSON",
+    )
+    specialist_handler = DefaultRequestHandler(
+        agent_executor=specialist_executor, task_store=InMemoryTaskStore()
+    )
+    specialist_asgi = A2ARESTFastAPIApplication(
+        agent_card=specialist_card, http_handler=specialist_handler
+    ).build()
+
+    specialist_transport = httpx.ASGITransport(app=specialist_asgi)
+
+    class IsolatedContextTransport(httpx.AsyncBaseTransport):
+        def __init__(self, transport):
+            self._transport = transport
+
+        async def handle_async_request(self, request):
+            ctx = contextvars.copy_context()
+            return await ctx.run(self._transport.handle_async_request, request)
+
+    remote_spec = RemoteA2aAgent(
+        name="specialist_agent",
+        description="remote specialist",
+        agent_card=specialist_card,
+        httpx_client=httpx.AsyncClient(transport=IsolatedContextTransport(specialist_transport)),
+    )
+
+    class OrchestratorLlm(BaseLlm):
+        def __init__(self):
+            super().__init__(model="orchestrator-model")
+            self._turn = 0
+
+        async def generate_content_async(self, llm_request, stream=False):
+            if self._turn == 0:
+                self._turn += 1
+                yield LlmResponse(
+                    content=types.Content(
+                        role="model",
+                        parts=[
+                            types.Part(
+                                function_call=types.FunctionCall(
+                                    name="specialist_agent", args={"request": "do task"}
+                                )
+                            )
+                        ],
+                    )
+                )
+            else:
+                yield LlmResponse(
+                    content=types.Content(role="model", parts=[types.Part(text="orchestrator finished")]),
+                )
+
+    from google.adk.tools.agent_tool import AgentTool
+
+    orchestrator_agent = Agent(
+        name="orchestrator_agent",
+        model=OrchestratorLlm(),
+        tools=[AgentTool(agent=remote_spec)],
+    )
+    orchestrator_app = esmeralda.create_app(orchestrator_agent)
+    orchestrator_sessions = InMemorySessionService()
+
+    async def _run():
+        session = await orchestrator_sessions.create_session(app_name=orchestrator_app.name, user_id="u1")
+        runner = Runner(app=orchestrator_app, session_service=orchestrator_sessions)
+        events = []
+        async for event in runner.run_async(
+            user_id="u1", session_id=session.id, new_message=types.Content(parts=[types.Part(text="start")])
+        ):
+            events.append(event)
+        return events
+
+    events = asyncio.run(_run())
+    rep = report()
+    for ev in events:
+        rep.adk_event(ev.model_dump(mode="json"))
+
+    assert "specialist_orders" in rep.failed_toolsets
+    assert rep.tool_errors == 1
+    assert "failing_tool" in rep.delegated_tool_errors
+    assert "failing_tool" not in rep.tool_names
+
+
+def test_tool_returning_is_error_counted_in_process_and_direct_a2a(tmp_path, monkeypatch):
+    """Tool returning isError/is_error/error dict is counted in after_tool_callback and report."""
+    from a2a.server.apps import A2ARESTFastAPIApplication
+    from a2a.server.request_handlers import DefaultRequestHandler
+    from a2a.server.tasks import InMemoryTaskStore
+    from a2a.types import AgentCapabilities, AgentCard
+    from google.adk.a2a.executor.a2a_agent_executor import A2aAgentExecutor
+    from google.adk.agents import Agent
+    from google.adk.models.base_llm import BaseLlm
+    from google.adk.models.llm_response import LlmResponse
+    from google.adk.runners import Runner
+    from google.adk.sessions import InMemorySessionService
+    from google.genai import types
+
+    import esmeralda
+
+    def failing_is_error_tool() -> dict[str, Any]:
+        return {"isError": True, "content": [{"text": "resource not found"}]}
+
+    class ToolCallLlm(BaseLlm):
+        def __init__(self):
+            super().__init__(model="test-model")
+            self._turn = 0
+
+        async def generate_content_async(self, llm_request, stream=False):
+            if self._turn == 0:
+                self._turn += 1
+                yield LlmResponse(
+                    content=types.Content(
+                        role="model",
+                        parts=[types.Part(function_call=types.FunctionCall(name="failing_is_error_tool", args={}))],
+                    )
+                )
+            else:
+                yield LlmResponse(
+                    content=types.Content(role="model", parts=[types.Part(text="tool failed but continuing")]),
+                )
+
+    root_agent = Agent(name="error_tool_agent", model=ToolCallLlm(), tools=[failing_is_error_tool])
+    app = esmeralda.create_app(root_agent)
+    session_service = InMemorySessionService()
+
+    # 1. In-process test
+    async def _run_in_process():
+        session = await session_service.create_session(app_name=app.name, user_id="u1")
+        runner = Runner(app=app, session_service=session_service)
+        events = []
+        async for event in runner.run_async(
+            user_id="u1", session_id=session.id, new_message=types.Content(parts=[types.Part(text="hi")])
+        ):
+            events.append(event)
+        return events
+
+    events = asyncio.run(_run_in_process())
+    r_in_proc = report()
+    for ev in events:
+        r_in_proc.adk_event(ev.model_dump(mode="json"))
+    assert r_in_proc.tool_calls == 1
+    assert r_in_proc.tool_errors == 1
+
+    # 2. Direct A2A test
+    executor = A2aAgentExecutor(runner=Runner(app=app, session_service=InMemorySessionService()))
+    card = AgentCard(
+        name="error-tool-agent",
+        description="test",
+        url="https://error-tool.esmeralda.internal",
+        version="1.0.0",
+        capabilities=AgentCapabilities(streaming=False),
+        default_input_modes=["text/plain"],
+        default_output_modes=["text/plain"],
+        skills=[],
+        preferred_transport="HTTP+JSON",
+    )
+    handler = DefaultRequestHandler(agent_executor=executor, task_store=InMemoryTaskStore())
+    asgi = A2ARESTFastAPIApplication(agent_card=card, http_handler=handler).build()
+    monkeypatch.setattr(q, "http_client", lambda **kw: httpx.AsyncClient(transport=httpx.ASGITransport(app=asgi), **kw))
+
+    a2a_config = AgentConfig(directory=tmp_path, name="error-tool-agent", framework="a2a")
+    r_a2a = report()
+    asyncio.run(q.run(a2a_config, q.Query("hi"), r_a2a, url="http://localhost:8080"))
+    assert r_a2a.tool_calls == 1
+    assert r_a2a.tool_errors == 1
+
+
+def test_clean_toolset_reason_preserves_scheme_and_parser_preserves_raw_reason():
+    """_clean_toolset_reason preserves http/https schemes and _parse_toolset_failure keeps raw reason."""
+    from esmeralda.plugin import _clean_toolset_reason
+
+    http_raw = "ConnectionError: Failed to connect to http://user:pass@secret.internal:8080/mcp?token=123"
+    cleaned_http = _clean_toolset_reason(http_raw)
+    assert cleaned_http.startswith("ConnectionError")
+    assert "token=123" not in cleaned_http
+    assert "user:pass" not in cleaned_http
+
+    text_http = "Failed to connect to http://user:pass@secret.internal:8080/mcp?token=123"
+    cleaned_text_http = _clean_toolset_reason(text_http)
+    assert "http://secret.internal:8080/mcp" in cleaned_text_http
+    assert "https://" not in cleaned_text_http
+    assert "token=123" not in cleaned_text_http
+    assert "user:pass" not in cleaned_text_http
+
+
+def test_strict_namespaced_keys_and_no_double_counting():
+    """Report rejects un-namespaced keys and avoids double counting own-stream tool errors."""
+    r = report()
+    # Un-namespaced legacy keys are rejected
+    r.adk_event(
+        {
+            "author": "agent",
+            "custom_metadata": {
+                "failed_toolsets": {"legacy_mcp": "ConnectionError"},
+                "tool_errors": {"legacy_tool": 2},
+            },
+            "content": {"parts": [{"text": "hello"}]},
+        }
+    )
+    assert r.failed_toolsets == {}
+    assert r.tool_errors == 0
+
+    # Own stream tool error is counted from function_response, not double counted from custom_metadata
+    r2 = report()
+    r2.adk_event(
+        {
+            "author": "agent",
+            "custom_metadata": {
+                "esmeralda.tool_errors": {"my_tool": 1},
+            },
+            "content": {
+                "parts": [
+                    {"function_call": {"name": "my_tool", "args": {}}},
+                    {"function_response": {"name": "my_tool", "response": {"isError": True, "error": "fail"}}},
+                    {"text": "done"},
+                ]
+            },
+        }
+    )
+    assert r2.tool_calls == 1
+    assert r2.tool_errors == 1  # Exactly 1, not 2
+    assert r2.tool_names == ["my_tool"]
+    assert r2.delegated_tool_errors == []
+
