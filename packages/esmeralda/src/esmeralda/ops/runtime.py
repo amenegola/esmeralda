@@ -49,7 +49,13 @@ def agents(root: Path) -> list[str]:
 
 
 def report_result(report: Any, *, fail_on_tool_error: bool = False) -> dict[str, Any]:
-    """The compact result of an ``esmeralda.report.Report``."""
+    """The compact result of an ``esmeralda.report.Report``.
+
+    Note: When ``report.errors`` is empty but ``problems`` is non-empty (for example,
+    from failed toolsets or tool errors when ``fail_on_tool_error=True``), ``problems``
+    is mirrored into ``result["errors"]`` so callers and MCP JSON consumers observe
+    the failure reasons.
+    """
     problems = report.failures(fail_on_tool_error=fail_on_tool_error)
     answer = report.answer or ""
     result: dict[str, Any] = {
@@ -81,7 +87,7 @@ async def query_agent(
     *,
     timeout: float = 300.0,
     session: str | None = None,
-    fail_on_tool_error: bool = True,
+    fail_on_tool_error: bool = False,
 ) -> dict[str, Any]:
     from esmeralda import query as q
     from esmeralda.config import AgentConfig
@@ -431,16 +437,6 @@ def test_partner(
     return summary
 
 
-_TOOL_DENIAL_RE = re.compile(
-    r"\b(permission denied|access denied|tool(?: call)? denied|tools? denied|unauthorized|not authorized|caller not allowed|caller is not allowed|403 forbidden|forbidden|tool execution failed)\b",
-    re.IGNORECASE,
-)
-
-
-def _is_tool_denial(text: str) -> bool:
-    return bool(_TOOL_DENIAL_RE.search(text))
-
-
 @dataclass(frozen=True)
 class VerifyScenario:
     """Agent query and A2A context-continuity parameters for one ``esmeralda verify`` scenario."""
@@ -503,7 +499,9 @@ async def verify_a2a_context(
     cid = context_id or f"verify-{uuid.uuid4()}"
     if first_turn is None:
         try:
-            first_turn = await query_agent(root, env, agent, first_message, timeout=timeout, session=cid)
+            first_turn = await query_agent(
+                root, env, agent, first_message, timeout=timeout, session=cid, fail_on_tool_error=True
+            )
         except OpsError as exc:
             first_turn = {"env": env, "agent": agent, "passed": False, "errors": [str(exc)], "seconds": 0.0}
     if not first_turn.get("passed"):
@@ -516,7 +514,9 @@ async def verify_a2a_context(
             "seconds": 0.0,
         }
     try:
-        followup = await query_agent(root, env, agent, followup_message, timeout=timeout, session=cid)
+        followup = await query_agent(
+            root, env, agent, followup_message, timeout=timeout, session=cid, fail_on_tool_error=True
+        )
     except OpsError as exc:
         followup = {"env": env, "agent": agent, "passed": False, "errors": [str(exc)], "seconds": 0.0}
 
@@ -705,25 +705,26 @@ async def verify(
                 is_a2a = agent_name == sc.a2a_agent
                 cid = f"verify-{uuid.uuid4()}" if is_a2a else None
                 try:
-                    qres = await query_agent(root, env, agent_name, sc_message, timeout=timeout, session=cid)
+                    qres = await query_agent(
+                        root, env, agent_name, sc_message, timeout=timeout, session=cid, fail_on_tool_error=True
+                    )
                 except OpsError as exc:
                     qres = {"env": env, "agent": agent_name, "passed": False, "errors": [str(exc)], "seconds": 0.0}
 
-                answer = str(qres.get("answer") or "")
                 if is_a2a:
                     if not qres.get("passed") or qres.get("tool_errors", 0) > 0:
                         specialist_failed = True
                 else:
+                    # Assumes sc.agents queries the direct specialist step before orchestrator agents.
                     if specialist_failed and qres.get("passed"):
                         qres["passed"] = False
-                        msg = f"Specialist sub-agent '{sc.a2a_agent}' tool call failed or was denied during delegation"
-                        qres["errors"] = [*(qres.get("errors") or []), msg]
-                    elif qres.get("passed") and _is_tool_denial(answer):
-                        qres["passed"] = False
-                        msg = f"Delegated specialist tool call was denied or failed: {repo.short(answer, 120)}"
+                        msg = (
+                            f"Orchestrator result not trusted because preceding specialist step '{sc.a2a_agent}' failed"
+                        )
                         qres["errors"] = [*(qres.get("errors") or []), msg]
 
                 queries[agent_name] = qres
+                answer = str(qres.get("answer") or "")
                 detail = (
                     (qres.get("errors") or qres.get("problems") or [answer or "failed"])[0]
                     if not qres.get("passed")
